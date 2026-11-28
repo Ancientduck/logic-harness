@@ -18,8 +18,27 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Iterable
 
 # ── config ──────────────────────────────────────────────────────────────────
 DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "memory", "Memory.db")
-MIN_SCORE = 0.30          # minimum trigger-overlap score to surface
+MIN_SCORE = 0.70          # minimum trigger-overlap score to surface
 MAX_HITS  = 8             # default retrieval cap
+
+# ── generic-trigger blacklist (v4.1) ────────────────────────────────────────
+GENERIC_TRIGGERS = frozenset({
+    "game", "games", "play", "player", "age", "open", "source",
+    "math", "magic", "stuff", "thing", "things", "idea", "ideas",
+    "good", "bad", "fun", "cool", "nice", "hard", "easy",
+})
+
+def is_generic_trigger(t: str) -> bool:
+    """True when a trigger is too common to carry a memory on its own."""
+    if not t:
+        return True
+    if t.isdigit() or len(t) <= 2:
+        return True
+    if t in GENERIC_TRIGGERS:
+        return True
+    if re.match(r'^(19|20)\d{2}$', t):
+        return True
+    return False
 BST       = timezone(timedelta(hours=6))
 
 FILLER_WORDS = frozenset(
@@ -329,7 +348,18 @@ class MemoryStore:
                 continue
 
             overlap_count = len(matched_triggers)
-            score = 0.50 if overlap_count == 1 else 0.75 if overlap_count == 2 else 0.90 if overlap_count >= 3 else 0.0
+
+            if overlap_count == 1:
+                trig = next(iter(matched_triggers))
+                # a lone generic trigger ("2026", "game", "age", "math") is not enough;
+                # a lone specific trigger ("pathfinder", "gpa", "hsc") still counts.
+                if is_generic_trigger(trig):
+                    continue
+                score = 0.70
+            elif overlap_count == 2:
+                score = 0.80
+            else:                       # 3 or more
+                score = 0.90
 
             if score >= MIN_SCORE:
                 scored.append(SearchHit(

@@ -92,7 +92,7 @@ Evaluate sequentially. Output immediately when met, then yield control:
 1. Search needed? (Factual lookup, or user states anything unfamiliar, unexpected, or incorrect → verify via search_net first, never assume/challenge blind). → <tool> JSON. Wait. 
 2. Existing tool matches task? → <tool> JSON. Wait.
 3. Need to RUN code?
-   - Normal execution → output exactly one ```python block
+   - Normal execution → output exactly one ```python  block
    - Long-running / background task → output exactly one ```python thread block
    STOP immediately after the closing fence.
 

@@ -134,9 +134,6 @@ class ToolRouter:
             (r'\b(click|tap|press)\b.{0,25}\b(phone|mobile)\b.{0,15}\bbutton\b', 'click_phone_button.py', 5.0),
 
             # ─── MUSIC ──────────────────────────────────────────────────
-            (r'\bplay\b.{0,45}\b(song|music|track|album|playlist)\b', 'play_yt_music.py', 5.0),
-            (r'''\b(play|put on)\b\s+["'][^"']+["']''', 'play_yt_music.py', 3.0),
-            (r'\b(play|queue)\b\s+\S.{5,60}$', 'play_yt_music.py', 2.0),
 
             # ─── SEARCH ─────────────────────────────────────────────────
             (r'\b(find|get|search|download|grab|look\s+for)\b.{0,60}\b(from|on)\s+(the\s+)?(net|web|internet|online)\b', 'search_net', 7.0),
@@ -200,14 +197,13 @@ class ToolRouter:
         )
 
         self.exclusive: dict[str, list[str]] = {
-            'yt_vid_transcript.py': ['scrape_site.py', 'search_net', 'play_yt_music.py', 'find_file.py'],
+            'yt_vid_transcript.py': ['scrape_site.py', 'search_net', 'find_file.py'],
             'scrape_site.py': ['search_net'],
             'send_message_to_messenger.py': ['chat_monitor', 'search_net'],
             'chat_monitor': ['check_screen', 'send_message_to_messenger.py'],
             'check_screen': ['chat_monitor'],
             'find_file.py': ['search_net'],
             'search_net': ['find_file.py'],
-            'play_yt_music.py': ['yt_vid_transcript.py', 'search_net'],
             'calendar_add_multiple_events.py': ['search_net'],
             'exercise_logger.py': ['search_net'],
         }

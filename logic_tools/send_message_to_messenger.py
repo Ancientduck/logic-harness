@@ -251,12 +251,26 @@ def load_inbox_urls():
     return {}
 
 
+
+GENERIC_IGNORE_NAMES = {
+    "chats", "messenger", "active now", "contacts", "search results", 
+    "marketplace", "no chats selected", "message", "messages", "actions", "send"
+}
+
+def is_generic_name(name):
+    if not name:
+        return True
+    clean = name.strip().lower()
+    return clean in GENERIC_IGNORE_NAMES or len(clean) < 2
+
 def save_nickname(nickname, real_name):
     if not nickname or not real_name:
         return
     key = nickname.strip().lower()
     val = real_name.strip()
     if not key or not val or key == val.lower():
+        return
+    if is_generic_name(key) or is_generic_name(val):
         return
     try:
         nicks = load_nicknames()
@@ -272,7 +286,7 @@ def save_inbox_url(real_name, url):
     if not real_name or not url or "/t/" not in url:
         return
     key = real_name.strip().lower()
-    if not key:
+    if not key or is_generic_name(key):
         return
     try:
         urls = load_inbox_urls()
@@ -480,10 +494,10 @@ def get_current_recipient(driver, aliases, real_search_name, prev_composer="", k
 
 def check_current_thread(driver, aliases, real_search_name):
     state, name = get_composer_state(driver)
-    if state == 'named' and _matches_any(name, aliases, real_search_name):
+    if state == 'named' and not is_generic_name(name) and _matches_any(name, aliases, real_search_name):
         return name
     title = get_window_title_name(driver)
-    if title and _matches_any(title, aliases, real_search_name):
+    if title and not is_generic_name(title) and _matches_any(title, aliases, real_search_name):
         return title
     return ""
 
@@ -644,10 +658,35 @@ def send_message(name='', msg='', file_path=''):
     driver = get_driver()
     _dbg("DRIVER_OK", url=driver.current_url)
 
-    if not find_messenger_tab(driver):
-        _dbg("NO_TAB", handles=len(driver.window_handles), urls=[h for h in driver.window_handles])
+    tab_found = find_messenger_tab(driver)
+    current_u = driver.current_url if tab_found else ""
+    if not tab_found:
+        _dbg("NO_TAB", handles=len(driver.window_handles))
         driver.get("https://www.messenger.com")
         _dbg("NAVIGATED", url=driver.current_url)
+    elif current_u.rstrip("/") in ("https://www.messenger.com/t", "https://messenger.com/t"):
+        _dbg("EMPTY_T_URL", url=current_u)
+        # Messenger is at the empty thread placeholder.
+        # Check if we have a cached target URL for this contact; if so, jump directly.
+        cached_urls = load_inbox_urls()
+        target_jump = cached_urls.get(real_search_name.lower())
+        if not target_jump:
+            for alias in aliases:
+                if alias in cached_urls:
+                    target_jump = cached_urls[alias]
+                    break
+        if target_jump and "/t/" in target_jump:
+            _dbg("EMPTY_T_DIRECT_JUMP", url=target_jump)
+            driver.get(target_jump)
+        else:
+            try:
+                WebDriverWait(driver, 2, poll_frequency=0.1).until(
+                    lambda d: d.find_elements(By.CSS_SELECTOR, "div[role='navigation']")
+                )
+                _dbg("EMPTY_T_BYPASS_RELOAD")
+            except Exception:
+                driver.get("https://www.messenger.com")
+                _dbg("NAVIGATED_ROOT", url=driver.current_url)
 
     try:
         wait = wait_for_messenger_ready(driver)
