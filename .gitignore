@@ -62,3 +62,6 @@ logic_skills/*
 # Local Test Files
 test.py
 to_do/
+
+python/
+uv/

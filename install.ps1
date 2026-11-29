@@ -4,17 +4,19 @@
 #    is not the Windows drive (D:, E:, ...) if one exists, otherwise under
 #    your user profile. You can type any other folder. Never System32.
 #  - First clones https://github.com/Ancientduck/logic-harness if needed
-#  - Uses its OWN private, pinned Python 3.13 (python-build-standalone,
-#    SHA-256 verified), stored inside the LOGIC folder. Any Python already
-#    on the PC (old OR brand new) is never touched, so it can never break
-#    LOGIC's dependencies.
-#  - Wheel-only installs (--only-binary=:all:), so pip can NEVER start
-#    a source build that needs a C compiler.
+#  - Installs uv (fast Python manager) into <LOGIC>\uv and uses it to download
+#    LOGIC's OWN private Python 3.13 into <LOGIC>\python. Any Python already
+#    on the PC (old OR brand new) is never touched, and nothing is added to
+#    PATH or the registry for it, so it can never break LOGIC's dependencies.
+#  - Python packages are installed with uv (parallel + cached = very fast),
+#    wheel-only (--no-build), so a C compiler is never needed. If uv fails
+#    the installer falls back to pip automatically.
 #  - Prefers requirements.lock (exact pinned versions) over requirements.txt
 #  - Installs Everything + its es.exe command-line tool (same folder, on PATH)
 #  - Python packages can be installed fully offline: put .whl files in a
 #    "wheels" folder inside the LOGIC folder (Chromium/npm/winget still
 #    need internet).
+#  - Start LOGIC afterwards with start_logic.bat (it ships in the repo).
 #
 #  Usage:
 #    Right-click -> Run with PowerShell
@@ -30,13 +32,13 @@ param(
 $ErrorActionPreference = 'Stop'
 $ProgressPreference   = 'SilentlyContinue'
 
-# --- Pinned embedded Python (python-build-standalone, astral-sh) -----
-$RT_TAG   = '20261026'
-$RT_VER   = '3.13.18'
-$RT_FILE  = "cpython-$RT_VER+$RT_TAG-x86_64-pc-windows-msvc-install_only.tar.gz"
-$RT_URL   = "https://github.com/astral-sh/python-build-standalone/releases/download/$RT_TAG/$($RT_FILE -replace '\+','%2B')"
-$RT_SHA   = 'EBE90CC1DCE2DD2D7AFA1F0AA9B6C269C7C0174AEABDC6A801381602B7283424'
-$RUNTIME_DIR = $null   # set once the LOGIC folder is known (<LOGIC>\.runtime)
+# --- Bundled Python via uv (astral-sh) -------------------------------
+# uv downloads a standalone CPython (python-build-standalone) into the LOGIC folder.
+# '3.13' = newest 3.13.x that uv knows. Use an exact version such as '3.13.12' to pin it.
+$PY_VERSION     = '3.13'
+$UV_INSTALL_URL = 'https://astral.sh/uv/install.ps1'
+$UV_DIR = $null   # set once the LOGIC folder is known (<LOGIC>\uv)
+$PY_DIR = $null   # set once the LOGIC folder is known (<LOGIC>\python)
 
 # --- Pinned es.exe (Everything command-line interface, voidtools) ----
 $ES_VER = '1.1.0.27'
@@ -103,52 +105,102 @@ function Invoke-Download([string]$Url, [string]$Dest, [string]$Label = 'embedded
     return $false
 }
 
+function Get-UvExe {
+    if (-not $UV_DIR -or -not (Test-Path -LiteralPath $UV_DIR)) { return $null }
+    $f = Get-ChildItem -LiteralPath $UV_DIR -Filter 'uv.exe' -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($f) { return $f.FullName }
+    return $null
+}
+
+function Find-BundledPython {
+    # Newest python.exe that uv placed under <LOGIC>\python\cpython-3.13*, or $null.
+    if (-not $PY_DIR -or -not (Test-Path -LiteralPath $PY_DIR)) { return $null }
+    $dirs = @(Get-ChildItem -LiteralPath $PY_DIR -Directory -Filter 'cpython-3.13*' -ErrorAction SilentlyContinue |
+              Sort-Object Name -Descending)
+    foreach ($d in $dirs) {
+        $exe = Join-Path $d.FullName 'python.exe'
+        if (Test-Path -LiteralPath $exe -PathType Leaf) { return $exe }
+    }
+    return $null
+}
+
+function Install-Uv {
+    $uv = Get-UvExe
+    if ($uv) {
+        Write-Host "Reusing uv: $uv" -ForegroundColor Green
+        return $uv
+    }
+    Write-Host 'Installing uv (fast Python manager) into the LOGIC folder...' -ForegroundColor Gray
+    New-Item -ItemType Directory -Path $UV_DIR -Force | Out-Null
+    $env:UV_INSTALL_DIR           = $UV_DIR
+    $env:INSTALLER_NO_MODIFY_PATH = '1'   # never touch the user's PATH
+    $env:UV_NO_MODIFY_PATH        = '1'
+
+    # Run uv's own installer in a child PowerShell so its exit/errors cannot stop this script.
+    $hostExe = (Get-Process -Id $PID).Path
+    if (-not $hostExe -or -not (Test-Path -LiteralPath $hostExe)) { $hostExe = "$PSHOME\powershell.exe" }
+    $cmd = "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; irm '$UV_INSTALL_URL' | iex"
+    for ($i = 1; $i -le 3; $i++) {
+        try { & $hostExe -NoProfile -ExecutionPolicy Bypass -Command $cmd | Out-Host } catch { }
+        $uv = Get-UvExe
+        if ($uv) { break }
+        Write-Host "uv install attempt $i/3 failed." -ForegroundColor Yellow
+        Start-Sleep -Seconds 2
+    }
+    if (-not $uv) {
+        throw 'Could not install uv. Check the internet connection (astral.sh and github.com must be reachable) and rerun.'
+    }
+    Write-Host "uv ready: $uv" -ForegroundColor Green
+    return $uv
+}
+
 function Get-EmbeddedPython {
-    # 1) Reuse an already-installed LOGIC runtime
-    $rt = Join-Path $RUNTIME_DIR 'python.exe'
-    if (Test-Path $rt) {
+    # 1) Reuse an already-installed bundled Python
+    $rt = Find-BundledPython
+    if ($rt) {
         $v = Get-PyVer $rt
         if ($v -like '3.13.*') {
-            Write-Host "Reusing existing LOGIC runtime (Python $v): $rt" -ForegroundColor Green
+            Write-Host "Reusing LOGIC's bundled Python ${v}: $rt" -ForegroundColor Green
             return $rt
         }
-        Write-Host "Existing runtime is Python $v - will re-download 3.13." -ForegroundColor Yellow
-        Remove-Item -LiteralPath $RUNTIME_DIR -Recurse -Force -ErrorAction SilentlyContinue
+        Write-Host "Existing bundled Python is $v - reinstalling 3.13." -ForegroundColor Yellow
+        Remove-Item -LiteralPath $PY_DIR -Recurse -Force -ErrorAction SilentlyContinue
     }
 
-    # 2) Download the pinned standalone build + verify checksum
-    $tmp = Join-Path $env:TEMP $RT_FILE
-    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
-    if (-not (Invoke-Download -Url $RT_URL -Dest $tmp)) {
-        throw "Could not download the private Python runtime. Check the internet connection (github.com must be reachable) and rerun."
+    # 2) uv, then the standalone Python inside <LOGIC>\python
+    $uv = Install-Uv
+    New-Item -ItemType Directory -Path $PY_DIR -Force | Out-Null
+    $env:UV_PYTHON_INSTALL_DIR      = $PY_DIR
+    $env:UV_PYTHON_INSTALL_BIN      = '0'   # no python.exe shims in the user's profile
+    $env:UV_PYTHON_INSTALL_REGISTRY = '0'   # no Windows registry entries
+    Write-Host "Installing Python $PY_VERSION with uv into $PY_DIR ..." -ForegroundColor Gray
+    & $uv python install $PY_VERSION | Out-Host
+    if ($LASTEXITCODE -ne 0) {
+        throw 'uv could not download Python. Check the internet connection (github.com must be reachable) and rerun.'
     }
-    if (-not (Test-FileSha256 -Path $tmp -ExpectedUpper $RT_SHA)) {
-        $actual = (Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash
-        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
-        throw "Embedded Python download failed the SHA-256 check (got $actual). The file was corrupted or tampered with - rerun the installer."
-    }
-    Write-Host 'Checksum OK.' -ForegroundColor Green
-
-    # 3) Extract with tar.exe (built into Windows 10 1803+)
-    $tar = Get-Command tar.exe -ErrorAction SilentlyContinue
-    if (-not $tar) { throw 'tar.exe not found. Update Windows 10 (1803+) and rerun.' }
-    $extractRoot = Join-Path $env:TEMP ("logic-rt-" + [System.Guid]::NewGuid().ToString('N'))
-    New-Item -ItemType Directory -Path $extractRoot -Force | Out-Null
-    & $tar.Source -xzf $tmp -C $extractRoot
-    if ($LASTEXITCODE -ne 0) { throw 'Could not extract the embedded Python runtime (tar failed).' }
-    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
-
-    $src = Join-Path $extractRoot 'python'
-    if (-not (Test-Path (Join-Path $src 'python.exe'))) { throw 'Unexpected runtime archive layout (python.exe not found).' }
-    New-Item -ItemType Directory -Path (Split-Path -Parent $RUNTIME_DIR) -Force | Out-Null
-    if (Test-Path $RUNTIME_DIR) { Remove-Item -LiteralPath $RUNTIME_DIR -Recurse -Force }
-    Move-Item -LiteralPath $src -Destination $RUNTIME_DIR
-    Remove-Item -LiteralPath $extractRoot -Recurse -Force -ErrorAction SilentlyContinue
-
+    $rt = Find-BundledPython
+    if (-not $rt) { throw "uv finished but python.exe was not found under $PY_DIR." }
     $v = Get-PyVer $rt
-    if ($v -notlike '3.13.*') { throw "Embedded runtime check failed (found Python $v)." }
-    Write-Host "Embedded Python $v ready: $rt" -ForegroundColor Green
+    if ($v -notlike '3.13.*') { throw "Bundled Python check failed (found Python $v)." }
+    Write-Host "Bundled Python $v ready: $rt" -ForegroundColor Green
     return $rt
+}
+
+function Initialize-BundledPython([string]$PythonExe) {
+    # uv marks its Pythons "externally managed", which makes plain 'pip install' fail.
+    # LOGIC (and you) run plain pip install, so remove the marker from THIS private copy only.
+    $pyHome = Split-Path -Parent $PythonExe
+    Get-ChildItem -LiteralPath $pyHome -Recurse -Depth 2 -Filter 'EXTERNALLY-MANAGED' -File -ErrorAction SilentlyContinue |
+        Remove-Item -Force -ErrorAction SilentlyContinue
+
+    # Make sure pip exists, so a plain 'pip install' works later.
+    $pipOk = $false
+    try { & $PythonExe -m pip --version *> $null; $pipOk = ($LASTEXITCODE -eq 0) } catch { }
+    if (-not $pipOk) {
+        Write-Host 'pip not found in the bundled Python - installing it with ensurepip...' -ForegroundColor Yellow
+        & $PythonExe -m ensurepip --upgrade | Out-Host
+        if ($LASTEXITCODE -ne 0) { Write-Host 'ensurepip failed - uv will still install the packages.' -ForegroundColor Yellow }
+    }
 }
 
 function Refresh-Path {
@@ -210,18 +262,47 @@ function Get-DefaultInstallRoot {
     return (Join-Path $env:LOCALAPPDATA 'logic-harness')
 }
 
+function Select-FolderDialog([string]$InitialDir) {
+    try {
+        Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
+        $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+        $dlg.Description = 'Select or create the folder where LOGIC will be installed'
+        $dlg.ShowNewFolderButton = $true
+        if ($InitialDir -and (Test-Path -LiteralPath $InitialDir)) {
+            $dlg.SelectedPath = $InitialDir
+        }
+        $res = $dlg.ShowDialog()
+        if ($res -eq [System.Windows.Forms.DialogResult]::OK -and $dlg.SelectedPath) {
+            return $dlg.SelectedPath
+        }
+    } catch {
+        Write-Host "Could not open folder picker: $($_.Exception.Message)" -ForegroundColor Yellow
+    }
+    return $null
+}
+
 function Resolve-InstallRoot([string]$Requested) {
     # Returns an existing, writable folder that is not under C:\Windows.
-    # With -InstallDir the choice is final; otherwise the user may accept the default or type another.
+    # With -InstallDir the choice is final; otherwise the user may accept the default, press B to browse, or type a path.
     $default     = Get-DefaultInstallRoot
     $interactive = -not $Requested
     $pick        = if ($Requested) { $Requested } else { $default }
     while ($true) {
         if ($interactive) {
             Write-Host ''
-            Write-Host "LOGIC will be installed in this folder: $pick" -ForegroundColor Cyan
-            $ans = (Read-Host 'Press ENTER to accept, or type a different folder (for example D:\logic-harness)').Trim().Trim('"')
-            if ($ans) { $pick = $ans }
+            Write-Host "Default install folder: $pick" -ForegroundColor Cyan
+            $ans = (Read-Host 'Press ENTER to browse for a folder, Y to use default, or type a path').Trim().Trim('"')
+            if (-not $ans) {
+                $chosen = Select-FolderDialog (Split-Path -Parent $pick)
+                if ($chosen) {
+                    $pick = $chosen
+                } else {
+                    Write-Host 'Folder selection cancelled.' -ForegroundColor Yellow
+                    continue
+                }
+            } elseif ($ans -ine 'y') {
+                $pick = $ans
+            }
         }
         $problem = $null
         $full    = $null
@@ -246,30 +327,45 @@ function Invoke-PipInstall([string]$PythonExe, [string[]]$PyPrefix, [string]$Req
     $wheelsDir = Join-Path $scriptDir 'wheels'
     $hasWheels = (Test-Path $wheelsDir) -and (@(Get-ChildItem -LiteralPath $wheelsDir -Filter *.whl -ErrorAction SilentlyContinue).Count -gt 0)
 
-    # Upgrading pip needs PyPI, so skip it in offline mode; a failure is not fatal.
-    if (-not $hasWheels) {
-        & $PythonExe @PyPrefix -m pip install --upgrade pip
-        if ($LASTEXITCODE -ne 0) { Write-Host 'Could not upgrade pip - continuing with the version bundled in the runtime.' -ForegroundColor Yellow }
-    }
-
     # Warn when the dependency list is not pinned (pinned = identical installs on every PC).
     $unpinned = @(Get-Content -LiteralPath $ReqFile |
         ForEach-Object { $_.Trim() } |
         Where-Object { $_ -and -not $_.StartsWith('#') -and -not $_.StartsWith('-') -and $_ -notmatch '==' })
     if ($unpinned.Count -gt 0) {
-        Write-Host "Note: $($unpinned.Count) package(s) in $(Split-Path -Leaf $ReqFile) are not pinned to an exact version, so pip may install newer releases than the ones LOGIC was tested with." -ForegroundColor Yellow
+        Write-Host "Note: $($unpinned.Count) package(s) in $(Split-Path -Leaf $ReqFile) are not pinned to an exact version, so newer releases than the ones LOGIC was tested with may be installed." -ForegroundColor Yellow
         Write-Host 'To make every install identical, run this on your working PC and commit the file:  python -m pip freeze > requirements.lock' -ForegroundColor Yellow
     }
 
-    if ($hasWheels) {
-        Write-Host "Offline mode: installing wheels from $wheelsDir (PyPI will NOT be contacted)." -ForegroundColor Green
-        & $PythonExe @PyPrefix -m pip install --no-index --find-links "$wheelsDir" --only-binary=:all: -r $ReqFile
-    } else {
-        Write-Host 'Installing from PyPI. Wheel-only mode: source builds are forbidden.' -ForegroundColor Gray
-        Write-Host 'If this fails with "no matching distribution", a package has no wheel for Python 3.13 on Windows.' -ForegroundColor Yellow
-        & $PythonExe @PyPrefix -m pip install --only-binary=:all: -r $ReqFile
+    # 1) uv: parallel downloads + cache, far faster than pip. --no-build = wheels only (no compiler needed).
+    $ok = $false
+    $uv = Get-UvExe
+    if ($uv) {
+        $env:UV_LINK_MODE = 'copy'   # LOGIC and uv's cache may be on different drives
+        if ($hasWheels) {
+            Write-Host "Offline mode: installing wheels from $wheelsDir (PyPI will NOT be contacted)." -ForegroundColor Green
+            & $uv pip install --python $PythonExe --no-build --no-index --find-links "$wheelsDir" -r $ReqFile
+        } else {
+            Write-Host 'Installing with uv (fast). Wheel-only mode: source builds are forbidden.' -ForegroundColor Gray
+            Write-Host 'If this fails with "no matching distribution", a package has no wheel for Python 3.13 on Windows.' -ForegroundColor Yellow
+            & $uv pip install --python $PythonExe --no-build -r $ReqFile
+        }
+        $ok = ($LASTEXITCODE -eq 0)
+        if (-not $ok) { Write-Host 'uv could not finish the install - retrying with pip...' -ForegroundColor Yellow }
     }
-    if ($LASTEXITCODE -ne 0) { throw 'Python dependencies installation failed. Review the pip error above.' }
+
+    # 2) Fallback: classic pip (the previous behaviour).
+    if (-not $ok) {
+        if (-not $hasWheels) {
+            & $PythonExe @PyPrefix -m pip install --upgrade pip
+            if ($LASTEXITCODE -ne 0) { Write-Host 'Could not upgrade pip - continuing with the version bundled in the runtime.' -ForegroundColor Yellow }
+        }
+        if ($hasWheels) {
+            & $PythonExe @PyPrefix -m pip install --no-index --find-links "$wheelsDir" --only-binary=:all: -r $ReqFile
+        } else {
+            & $PythonExe @PyPrefix -m pip install --only-binary=:all: -r $ReqFile
+        }
+        if ($LASTEXITCODE -ne 0) { throw 'Python dependencies installation failed. Review the error above.' }
+    }
 }
 
 function Invoke-WingetInstall([string]$Id, [string]$Name) {
@@ -412,8 +508,9 @@ try {
         }
     }
 
-    # The private Python runtime lives inside the LOGIC folder (same drive as LOGIC).
-    $RUNTIME_DIR = Join-Path $scriptDir '.runtime'
+    # uv and the private Python live inside the LOGIC folder (same drive as LOGIC).
+    $UV_DIR = Join-Path $scriptDir 'uv'
+    $PY_DIR = Join-Path $scriptDir 'python'
 
     $requirements  = Join-Path $scriptDir 'requirements.txt'
     $dashboard     = Join-Path $scriptDir 'setup_dashboard.html'
@@ -436,18 +533,19 @@ try {
     }
 
     # ---------------------------------------------------------------
-    Write-Section '1/8 Private Python 3.13 runtime (pinned, independent of the system)'
-    Write-Host 'LOGIC uses its own pinned Python so its libraries always match. Python versions already on this PC are left alone.' -ForegroundColor Gray
+    Write-Section '1/8 Private Python 3.13 (installed with uv into the LOGIC folder)'
+    Write-Host "LOGIC uses its own Python in $PY_DIR so its libraries always match. Python versions already on this PC are left alone." -ForegroundColor Gray
     Refresh-Path
     $appPython   = Get-EmbeddedPython
     $appPyPrefix = @()
+    Initialize-BundledPython $appPython
 
     $v = Get-PyVer -Exe $appPython -Prefix $appPyPrefix
     if (-not $v) { throw "Python at '$appPython' did not respond to a version check." }
     if (-not $v.StartsWith('3.13')) {
         throw "Refusing to continue: '$appPython' is Python $v. LOGIC requires 3.13.x."
     }
-    Write-Host "Using private Python $v" -ForegroundColor Green
+    Write-Host "Using LOGIC's private Python $v" -ForegroundColor Green
 
     # ---------------------------------------------------------------
     Write-Section '2/8 Node.js LTS and npm'
@@ -461,7 +559,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'npm version check failed.' }
 
     # ---------------------------------------------------------------
-    Write-Section '3/8 Python dependencies (wheel-only, compiler-free)'
+    Write-Section '3/8 Python dependencies (uv, wheel-only, compiler-free)'
     Invoke-PipInstall -PythonExe $appPython -PyPrefix $appPyPrefix -ReqFile $requirements
 
     & $appPython @appPyPrefix -m playwright install chromium
@@ -549,8 +647,20 @@ try {
     $binDir = Join-Path $env:LOCALAPPDATA 'LOGIC\bin'
     New-Item -ItemType Directory -Path $binDir -Force | Out-Null
     $shim = Join-Path $binDir 'logic.cmd'
-    $shimContent = "@echo off`r`nsetlocal`r`ncd /d `"$scriptDir`"`r`n`"$appPython`" `"$tui`" %*`r`nexit /b %errorlevel%`r`n"
-    [System.IO.File]::WriteAllText($shim, $shimContent, [System.Text.Encoding]::ASCII)
+    $pyHome  = Split-Path -Parent $appPython
+    $uvExe   = Get-UvExe
+    $uvHome  = if ($uvExe) { Split-Path -Parent $uvExe } else { $UV_DIR }
+    $shimLines = @(
+        '@echo off',
+        'setlocal',
+        "set `"PYDIR=$pyHome`"",
+        "set `"PATH=%PYDIR%;%PYDIR%\Scripts;$uvHome;%PATH%`"",
+        'set "PYTHONNOUSERSITE=1"',
+        "cd /d `"$scriptDir`"",
+        "`"%PYDIR%\python.exe`" `"$tui`" %*",
+        'exit /b %errorlevel%'
+    )
+    [System.IO.File]::WriteAllText($shim, (($shimLines -join "`r`n") + "`r`n"), [System.Text.Encoding]::ASCII)
     Add-UserPath $binDir
 
     Write-Section 'Setup dashboard'
@@ -564,6 +674,8 @@ try {
     Write-Host 'INSTALLATION COMPLETED' -ForegroundColor Green
     Write-Host "Python runtime: $appPython"
     Write-Host "Launcher: $shim"
+    $startBat = Join-Path $scriptDir 'start_logic.bat'
+    if (Test-Path -LiteralPath $startBat) { Write-Host "Start LOGIC any time with: $startBat" -ForegroundColor Green }
     Write-Host 'Open a NEW Command Prompt or PowerShell window after setup.'
     Write-Host "LOGIC folder: $scriptDir"
     Write-Host 'Run: 9router'
