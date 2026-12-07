@@ -1,14 +1,14 @@
-# LOGIC - Personal AI Companion & Automation Subsystem
+# LOGIC — Autonomous Desktop AI Companion & Agentic Ecosystem
 
-A high-performance, private, self-hosted AI companion and automation runtime designed for local system control, proactive monitoring, memory-augmented reasoning, and asynchronous multi-agent coordination.
+A private, self-hosted AI companion and automation runtime designed for local OS control, proactive monitoring, memory-augmented reasoning, and asynchronous multi-agent coordination.
 
 ---
 
 ## Architecture Overview
 
-LOGIC acts as an autonomous operational shell connecting local/cloud LLMs with native OS controls, hardware telemetry, and messaging networks.
+LOGIC acts as an autonomous operational shell connecting local and cloud LLMs with native Windows controls, hardware telemetry, and messaging networks.
 
-```
+```text
                   +-----------------------------------+
                   |            USER / VOICE           |
                   +-----------------+-----------------+
@@ -16,7 +16,7 @@ LOGIC acts as an autonomous operational shell connecting local/cloud LLMs with n
                                     v
                           +-------------------+
                           |     LOGIC Core    | <---> Activity Monitor
-                          |    (logic.py)     | <---> SQLite+FTS5 Memory
+                          |    (logic.py)     | <---> SQLite + FTS5 Memory
                           +---------+---------+
                                     |
           +-------------------------+-------------------------+
@@ -34,54 +34,45 @@ LOGIC acts as an autonomous operational shell connecting local/cloud LLMs with n
 ## Key Subsystems
 
 ### 1. Unified Gateway & Model Routing
-- **9Router Lifecycle Management**: Auto-spawns and monitors local 9Router gateway instances (`localhost:20128`) on launch.
-- **Streaming Response Pipeline**: Low-latency token-level streaming with automated reasoning effort controls.
-- **Groq & Cloud Fallbacks**: Autonomous history compacting and context summarization agents with automated fallback routines.
+- **9Router Lifecycle Management**: Auto-spawns and monitors local/cloud LLM routing for seamless model switching.
+- **Hot-Swapping**: Switch models on the fly without dropping conversation context.
 
-### 2. Tiered Persistent Memory (`logic_memory_manager.py`)
-**STILL IN PROGRESS*
+### 2. Memory System (Active)
+- **SQLite + FTS5**: Fast, persistent long-term memory with full-text search and contextual auto-recall.
+- **Session Summaries**: Automatically compacts and saves conversation history for continuity across restarts.
 
-### 3. Asynchronous Multi-Agent Delegation (`logic_hall.py`)
-- **Worker Registry**: Dispatch parallel background subtasks to specialized peer agents (**Vinci** and **Sage**).
-- **Non-blocking TUI**: Dedicated thread pools and message polling ensure user-facing responsiveness during execution.
+### 3. Multi-Agent Coordination (`logic_hall.py`)
+- **Vinci & Sage**: Asynchronous background worker agents for parallel research, coding, and execution.
+- **Non-Blocking Dispatch**: Delegate independent subtasks while keeping the main companion responsive.
 
-### 4. Continuous System & Context Awareness
-- **Activity Monitor (`activity_monitor.py`)**: Real-time foreground window tracking, process inspection, URL extraction, and duration monitoring.
-- **Schedule Sync**: Automated Google Calendar integration tracking daily cycles, upcoming agendas, and past milestones.
-- **Screen & Vision Analysis**: Visual inspection and reasoning via vision models (`check_screen`).
+### 4. Proactive Heartbeat & Telemetry (`logic_heartbeat.py`)
+- **Activity & Schedule Tracking**: Monitors active windows, upcoming calendar events, and system health.
+- **Personal News & Notifications**: Aggregates local/global news, Gmail, and phone notifications.
 
-### 5. Multi-Modal Audio Pipeline
-- **Real-Time TTS Streaming (`logic_voice.py`)**: Token-buffered sentence boundary detection using ONNX neural TTS models (`libritts_r`).
-- **Voice Ingestion & Controls (`user_voice.py`, `clap_detect.py`)**: Audio cues, mic capture, and speech overlay HUD.
-
-### 6. Extended Automation Toolset (`logic_tools/`)
-- **Communications**: Automated Messenger inbox monitoring and Selenium/Playwright chat dispatchers.
-- **Device Control**: ADB integration for Android notification extraction, SMS reading, and hardware button simulation.
-- **Web & Extraction**: Autonomous site scraper (`scrape_site.py`), dynamic multi-file downloader (`download_file.py`), and YouTube transcript analysis (`yt_vid_transcript.py`).
-- **Dynamic Skill Registry (`logic_skills/`)**: Folder-based declarative procedures (`skill.md`) loaded dynamically on demand.
+### 5. Tool & Skill Engine
+- **`logic_tools/`**: Native automation scripts for web research (`search_net.py`), Messenger, Google Calendar/Drive, ADB phone control, and file management.
+- **`logic_skills/`**: Modular procedural playbooks for specialized workflows.
 
 ---
 
-## Directory Structure
+## Project Structure
 
-```
-D:/Ai/logic/
-|-- logic.py                     # Main operational runtime & event loop
-|-- logic_prompt.py              # System personality, constraints & tool specs
-|-- logic_memory_manager.py      # SQLite+FTS5 tiered persistent memory engine
-|-- logic_voice.py               # ONNX TTS synthesis & voice streaming pipeline
-|-- user_voice.py                # Microphone audio ingestion & STT integration
-|-- activity_monitor.py          # Foreground window & URL telemetry daemon
-|-- tool_router.py               # Heuristic tool prediction engine
-|-- validator.py                 # Generated Python code validation & sanitizer
-|-- logic_hall.py                # Multi-agent worker orchestration (Vinci & Sage)
-|-- logic_tools/                 # Python automation scripts & API clients
-|   |-- google_calendar_drive_oauth.json        # Google Calendar / Drive credentials
-|   |-- send_message_to_messenger.py
-|   |-- scrape_site.py
-|   `-- ...
-|-- logic_skills/                # Task-specific procedural playbooks (Whitelisted: logic_code_modification, calendar_modification_tip, screenshot_window)
-`-- memory/                      # Context summaries and SQLite database stores
+```text
+logic/
+├── logic.py                     # Core runtime, TTS/voice loop, and command parser
+├── logic_hall.py                # Multi-agent coordinator (Vinci & Sage)
+├── logic_heartbeat.py           # Proactive background monitoring & telemetry
+├── logic_prompt.py              # System prompt & persona builder
+├── search_net.py                # Parallel web research & scraping engine
+├── personal_news.py             # Location-aware news aggregator
+├── logic_tools/                 # Automation scripts & API clients
+│   ├── google_calendar_drive_oauth.json
+│   ├── send_message_to_messenger.py
+│   ├── read_messenger_unread_messages.py
+│   ├── scrape_site.py
+│   └── ...
+├── logic_skills/                # Task-specific procedural playbooks
+└── memory/                      # Context summaries & SQLite FTS5 database
 ```
 
 ---
@@ -89,23 +80,31 @@ D:/Ai/logic/
 ## Terminal Commands & Shortcuts
 
 | Command | Action |
-|---------|--------|
+| :--- | :--- |
 | `/kill` | Instantly terminates the actively running generated Python script |
 | `/v` | Toggle voice input mode on/off |
-| `/compact` | Compacts conversational history via Groq/9Router summarizer |
+| `/compact` | Compacts conversational history via summarizer |
 | `/save` | Forces an immediate conversation session summary save |
 | `/hall` | Inspects status and unread buffers of Vinci and Sage |
-| `/stop <vinci/sage/both` | Sends an emergency stop signal to background workers |
+| `/stop <vinci/sage/both>` | Sends an emergency stop signal to background workers |
 | `/chat off` | Disconnects the active Messenger chat monitoring loop |
 | `/overlay` | Toggles the visual speech overlay HUD |
 | `/debug` | Toggles prompt debugging output |
 | `/model <name>` | Hot-swaps the underlying LLM provider/model |
-| `/reload` | Restarts the LOGIC subsystem cleanly while preserving the last 6 turns of conversation context |
+| `/reload` | Restarts LOGIC cleanly while preserving recent conversation context |
 
 ---
-## INSTALLATION
-run this in a Terminal as admin:
+
+## Installation
+
+Run the following command in a **Terminal as Administrator**:
+
+```powershell
 iex (irm https://raw.githubusercontent.com/Ancientduck/logic-harness/main/install.ps1)
+```
+
+---
 
 ## Security & Usage Notice
- To err is human; to hallucinate with absolute confidence is AI. Keep that in mind
+
+> *To err is human; to hallucinate with absolute confidence is AI. Keep that in mind.*
