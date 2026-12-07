@@ -31,7 +31,7 @@ DEBUG_PORT = 9222
 USER_DATA_DIR = os.path.expandvars(r"%LOCALAPPDATA%\BraveSoftware\Brave-Browser\LogicBrowserProfile")
 LOCK_PORT = 9301
 CHROMEDRIVER_PATH = r""
-BRAVE_PATH = os.path.expandvars(r"%LOCALAPPDATA%\BraveSoftware\Brave-Browser\Application\brave.exe")
+BRAVE_PATH = r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe"
 
 # Load user name dynamically from root .env
 _env_path = Path(__file__).resolve().parent.parent / ".env"

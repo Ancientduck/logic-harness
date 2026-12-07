@@ -29,3 +29,7 @@ tinyfish
 uiautomation
 webrtcvad-wheels==2.0.14.post1
 wmi
+ddgs
+pymupdf
+lxml
+httpx

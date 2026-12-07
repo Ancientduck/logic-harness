@@ -1,38 +1,17 @@
 from pathlib import Path
 
 
-from search_net import ask_search_net
-
-from openai import OpenAI
-
-
-
-
-
-
-
 import json
-
 import openai
 import sounddevice as sd
-
-
 import subprocess
 import time
 import os
 from pathlib import Path
-_hall_env = Path(__file__).resolve().parent / ".env"
-if _hall_env.exists():
-    from dotenv import load_dotenv
-    load_dotenv(_hall_env)
-
 from dotenv import load_dotenv
-load_dotenv()
+
 import re
-
-
 import base64
-
 import tempfile
 import os
 import queue
@@ -40,7 +19,11 @@ import threading
 import time
 from io import BytesIO
 
-
+_hall_env = Path(__file__).resolve().parent / ".env"
+if _hall_env.exists():
+    from dotenv import load_dotenv
+    load_dotenv(_hall_env)
+    
 print_lock = threading.Lock()
 log_sinks = {}
 
@@ -170,7 +153,7 @@ sys_prompt_sage = get_prompt("Sage")
 MODEL_VINCI = "gemini/gemini-3.5-flash-lite"
 MODEL_SAGE = "fi/glm-5.3-flash"
 
-client = OpenAI(
+client = openai.OpenAI(
     api_key=API_KEY,
     base_url=BASE_URL,
     default_headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
@@ -477,11 +460,23 @@ class Base_AI():
 
     
     def search_net(self,args):
-        tag_print(self.name, 'searching the net...')
+        import subprocess
+        print('\nsearching the net...')
         search_quest = args[0]
-
-        search_result = ask_search_net(search_quest)
-        tag_print(self.name, f"search_result:{search_result}")
+        import os
+        try:
+            script_dir = os.path.dirname(os.path.abspath(__file__))
+            res = subprocess.run(
+                ["python", os.path.join(script_dir, "search_net.py"), search_quest],
+                capture_output=True,
+                text=True,
+                timeout=45,
+                cwd=script_dir
+            )
+            search_result = res.stdout.strip() if res.returncode == 0 else f"Error: {res.stderr.strip()}"
+        except Exception as e:
+            search_result = f"Error executing search_net.py: {e}"
+        print(f"\nsearch_result:{search_result} ")
         yield from self.call(f"SCRIPT_RESULT: {search_result}")
 
   

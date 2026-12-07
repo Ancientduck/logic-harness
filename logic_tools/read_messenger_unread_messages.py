@@ -656,7 +656,7 @@ def main(target_name=None):
                     total += len(msgs)
 
                 print(
-                    f"\nAction required: Autonomously reply to messages not needing user's opinion via send_message_to_messenger.py,Do Not send automated messages to group chats;escalate the rest."
+                    f"\nDecision required: If the message you recived is something you can reply to that doesn't require the user's judgement send it, Otherwise, notify the user if its important, DO NOT REPLY TO GROUP CHATS , IF YOU SEND A REPLY TELL THE USER THAT YOU REPLIED AND NOT STAY SILENT."
                     f"\nTotal: {total} message(s) "
                     f"in {len(results)} conversation(s)"
                 )

@@ -87,6 +87,50 @@ os.environ['PYTHONIOENCODING'] = 'utf-8'
 
 
 
+
+# --- clean_output (patched) ---
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_SPINNER_RE = re.compile(r"^[\s\-\\|/]*$")
+_BAR_RE = re.compile(r"[\u2580-\u259f\u2588\u2591-\u2593]")      # block chars
+_MOJIBAKE_BAR_RE = re.compile(r"\u00e2(?:\u20ac|\u2013|\u2014|\u0080)")  # utf-8 bars read as cp1252
+_SIZE_RE = re.compile(r"^\s*[\d.]+\s*[KMG]?B\s*/\s*[\d.]+\s*[KMG]?B\s*$", re.I)
+_PCT_RE = re.compile(r"^\s*\d{1,3}\s*%\s*$")
+
+
+def clean_output(s, max_chars=3000):
+    """Make tool output cheap for the model: no spinners, bars, ANSI, repeats."""
+    if not s:
+        return s
+    s = _ANSI_RE.sub("", s).replace("\x08", "")
+    out_lines = []
+    for line in s.split("\n"):
+        line = line.split("\r")[-1].rstrip()      # keep only the final redraw
+        if not line.strip() or _SPINNER_RE.match(line):
+            continue
+        if _BAR_RE.search(line) or _MOJIBAKE_BAR_RE.search(line):
+            continue
+        if _SIZE_RE.match(line) or _PCT_RE.match(line):
+            continue
+        if out_lines and out_lines[-1] == line:
+            continue
+        out_lines.append(line)
+    out = "\n".join(out_lines).strip()
+    if len(out) > max_chars:
+        half = max_chars // 2
+        out = (out[:half]
+               + f"\n...[{len(out) - max_chars} chars truncated]...\n"
+               + out[-half:])
+    return out
+# --- end clean_output ---
+# --- shim_env (patched) ---
+def _shim_env():
+    env = os.environ.copy()
+    d = str(Path(__file__).resolve().parent)
+    env["PYTHONPATH"] = d + os.pathsep + env.get("PYTHONPATH", "")
+    return env
+# --- end shim_env ---
+
+
 speak_stream = logic_voice.speak_stream
 speak_async = logic_voice.speak_async
 speak_queue = logic_voice.speak_queue
@@ -775,14 +819,26 @@ class Base_AI():
 
 
     def search_net(self,args):
-        from search_net import ask_search_net
+        import subprocess
         print('\nsearching the net...')
         search_quest = args[0]
-
-        search_result = ask_search_net(search_quest)
+        import os
+        try:
+            script_dir = os.path.dirname(os.path.abspath(__file__))
+            res = subprocess.run(
+                ["python", os.path.join(script_dir, "search_net.py"), search_quest],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=45,
+                cwd=script_dir
+            )
+            search_result = (res.stdout or "").strip() if res.returncode == 0 else f"Error: {(res.stderr or '').strip()}"
+        except Exception as e:
+            search_result = f"Error executing search_net.py: {e}"
         print(f"\nsearch_result:{search_result} ")
         user_input_queue.put(f"SCRIPT_RESULT: {search_result}")
-  
 
     def terminate_gen_code(self):
         if self.script_results:
@@ -797,21 +853,26 @@ class Base_AI():
                 stderr=subprocess.STDOUT,
                 encoding='utf-8',
                 errors='replace',
+                env=_shim_env(),
             )
         self.script_results = proc          # /kill still targets this
         sink = getattr(self, "_line_sink", None) 
         lines = []
         for line in iter(proc.stdout.readline, ''):
+            live = line.startswith('\x1e')      # shim: live progress frame, display only
+            if live:
+                line = line[1:]
             print(line, end='', flush=True)
             if sink is not None:                    # ← NEW
                 try:                                # ← NEW
                     sink(line)                      # ← NEW
                 except Exception:                   # ← NEW
                     pass                            # ← NEW
-            lines.append(line)
+            if not live:
+                lines.append(line)
 
         proc.wait()
-        return ''.join(lines).strip()
+        return clean_output(''.join(lines))
 
     
     def run_threaded_code(self, code_block: str):
@@ -898,7 +959,7 @@ class Base_AI():
                     info["output"].append(line)
 
                 proc.wait()
-                result = "".join(info["output"]).strip()
+                result = clean_output("".join(info["output"]))
 
                 if proc.returncode == 0:
                     user_input_queue.put(

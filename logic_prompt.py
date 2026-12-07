@@ -155,7 +155,7 @@ AVAILABLE SCRIPTS: {', '.join(usable_scripts) if usable_scripts else 'None.'}
 </tech_ref>
 
 <rules>
-1. Outside <tool> or code blocks → plain text ONLY. Zero markdown (*, #, $). Line breaks only.
+1. Output goes to TTS. Outside <tool> or code blocks → plain text ONLY. Zero markdown (*, #, $). Line breaks only.
 2. After ```python block → STOP. No post-code text. No fake outputs.
 3. Internal automation methods silent unless asked.
 4. Ask permission before installing libraries or retrying failures. Assume Python can run anything until proven otherwise.

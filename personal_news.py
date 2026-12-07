@@ -11,216 +11,181 @@ from email.utils import parsedate_to_datetime
 from urllib.parse import quote
 
 # ---- CONFIG: edit these ----
-KEYWORDS = [
-    "Bangladesh admission test",
-    "HSC exam Bangladesh",
-    "Dhaka University admission",
-    "Bangladesh university admission",
-    "HSC result Bangladesh",
-    "Bangladesh education ministry",
-]
-USE_BLOCKLIST = False
-BLOCKLIST = [
-    "samsung", "galaxy", "study in", "medical education", "russian medical",
-    "sponsored", "advertisement", "buy now", "promo", "discount",
-    "diplomat", "runway", "school meals", "ldc graduation", "nikkei",
-    "fashion", "recipe", "movie", "celebrity", "horoscope", "lifestyle",
-    "cricket", "football", "concert", "traffic",
-]
-MAX_AGE_HOURS = 24          # hard ceiling; SAME_DAY_ONLY is stricter
-SAME_DAY_ONLY = True        # only stories published today (local date)
-USE_CORE_TERMS = False
-CORE_TERMS = [              # title MUST contain at least one of these
-    "admission", "hsc", "ssc", "exam", "examination", "result",
-    "gpa", "merit list", "seat plan", "question leak", "syllabus",
-    "curriculum", "university", "buet", "dhaka university",
-    "board", "ugc", "academic", "graduation", "education ministry",
-]
-
-RELEVANCE_TERMS = CORE_TERMS
-HL, GL, CEID = "en-BD", "BD", "BD:en"
-MAX_PER_QUERY = 15
-SHOW_SEEN = True
-RESOLVE_LINKS = False
-RESOLVE_WORKERS = 8
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-LOGS_DIR = os.path.join(BASE_DIR, "logs")
-os.makedirs(LOGS_DIR, exist_ok=True)
-LEDGER = os.path.join(LOGS_DIR, "news_seen.json")
-# ----------------------------
-
-BASE = "https://news.google.com/rss/search"
-UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
-_URL_CACHE = {}
-
-def feed_url(q):
-    return f"{BASE}?q={quote(q)}&hl={HL}&gl={GL}&ceid={CEID}"
-
-def load_json(path, default):
-    if os.path.exists(path):
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            return default
-    return default
-
-def save_json(path, obj):
+def get_location():
     try:
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(obj, f, indent=0)
-    except Exception as e:
-        print(f"  [save failed {path}: {e}]")
-
-def load_ledger_set(path):
-    data = load_json(path, {})
-    if isinstance(data, dict):
-        return set(data.get("seen", []))
-    if isinstance(data, list):
-        return set(data)
-    return set()
-
-def decode_google_news_url(source_url):
-    try:
-        art_id = source_url.split("/articles/")[1].split("?")[0]
-    except IndexError:
-        return source_url
-    if not art_id:
-        return source_url
-    if art_id in _URL_CACHE:
-        return _URL_CACHE[art_id]
-    real = None
-    try:
-        r = requests.get(f"https://news.google.com/rss/articles/{art_id}",
-                         headers=UA, timeout=8)
-        sg = re.search(r'data-n-a-sg="([^"]+)"', r.text)
-        ts = re.search(r'data-n-a-ts="([^"]+)"', r.text)
-        if sg and ts:
-            payload = [[
-                "Fbv4je",
-                '["garturlreq",[["X","X",["X","X"],null,null,1,1,"US:en",'
-                'null,1,null,null,null,null,null,0,1],"X","X",1,[1,1,1],1,1,'
-                'null,0,0,null,0],"' + art_id + '",' + ts.group(1) +
-                ',"' + sg.group(1) + '"]'
-            ]]
-            body = "f.req=" + quote(json.dumps(payload))
-            r2 = requests.post(
-                "https://news.google.com/_/DotsSplashUi/data/batchexecute",
-                headers={"content-type":
-                         "application/x-www-form-urlencoded;charset=UTF-8", **UA},
-                data=body, timeout=8)
-            for chunk in r2.text.split("\n\n"):
-                chunk = chunk.strip()
-                if not chunk or chunk.startswith(")]}'"):
-                    continue
-                try:
-                    arr = json.loads(chunk)
-                except Exception:
-                    continue
-                if isinstance(arr, list) and arr and isinstance(arr[0], list) \
-                        and len(arr[0]) > 2 and isinstance(arr[0][2], str) \
-                        and "garturlres" in arr[0][2]:
-                    real = json.loads(arr[0][2])[1]
-                    break
+        r = requests.get("http://ip-api.com/json/?fields=city,country", timeout=4)
+        if r.status_code == 200:
+            data = r.json()
+            return data.get("country", ""), data.get("city", "")
     except Exception:
         pass
-    if real and "news.google.com" not in real:
-        _URL_CACHE[art_id] = real
-        return real
-    return source_url
+    return "", ""
 
-def fetch(q):
-    try:
-        r = requests.get(feed_url(q), timeout=8, headers=UA)
-        r.raise_for_status()
-        root = ET.fromstring(r.content)
-    except Exception as e:
-        return q, [], str(e)
-    items = []
-    for it in root.iter("item"):
-        title = (it.findtext("title") or "").strip()
-        link = (it.findtext("link") or "").strip()
-        pub = it.findtext("pubDate")
-        src = it.find("source")
-        source = src.text.strip() if src is not None and src.text else ""
+def build_feeds():
+    country, city = get_location()
+    feeds = [("Global", "https://news.google.com/rss?hl=en-US&gl=US&ceid=US:en")]
+    if country:
+        feeds.insert(0, (country, f"https://news.google.com/rss/search?q={quote(country)}&hl=en-US&gl=US&ceid=US:en"))
+    if city:
+        feeds.insert(1 if country else 0, (city, f"https://news.google.com/rss/search?q={quote(city)}&hl=en-US&gl=US&ceid=US:en"))
+    return feeds
+
+FEEDS = build_feeds()
+
+
+MAX_AGE_HOURS = 24          # hard ceiling; SAME_DAY_ONLY is stricter
+SAME_DAY_ONLY = True        # only stories published today (local date)
+
+USE_CORE_TERMS = False
+CORE_TERMS = []
+
+RESOLVE_REAL_LINKS = False  # Set True to follow Google News redirects (slower)
+SHOW_SEEN = True            # False = show all fetched within window, True = only new since last run
+MAX_PER_FEED = 3            # max stories to keep per feed
+# -----------------------------
+
+news_path = os.path.join(os.path.dirname(__file__), "personal_news.json")
+headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) LogicNews/2.0"}
+
+def load_json():
+    if os.path.exists(news_path):
         try:
-            dt = parsedate_to_datetime(pub)
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
+            with open(news_path, "r", encoding="utf-8") as f:
+                return json.load(f)
         except Exception:
-            dt = None
-        items.append({"title": title, "link": link, "dt": dt, "source": source})
-    return q, items, None
+            pass
+    return {"seen": [], "digest": []}
 
-def thash(title):
-    return hashlib.md5(title.lower().encode("utf-8")).hexdigest()
+def save_json(path, data):
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
 
-def blocked(title):
-    if not USE_BLOCKLIST:
-        return False
-    t = title.lower()
-    return any(b in t for b in BLOCKLIST)
+def clean_title(title):
+    # Google News appends ' - SourceName' at the end of titles
+    if " - " in title:
+        parts = title.rsplit(" - ", 1)
+        if len(parts[0]) > 10:
+            return parts[0]
+    return title
 
-def relevant(title):
-    if not USE_CORE_TERMS:
-        return True
-    t = title.lower()
-    return any(term in t for term in CORE_TERMS)
+def parse_date(date_str):
+    if not date_str:
+        return None
+    try:
+        dt = parsedate_to_datetime(date_str)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except Exception:
+        return None
 
+def fetch_feed(label, url):
+    items = []
+    try:
+        resp = requests.get(url, headers=headers, timeout=8)
+        if resp.status_code != 200:
+            return label, items, f"HTTP {resp.status_code}"
+        
+        root = ET.fromstring(resp.content)
+        channel = root.find("channel")
+        if channel is None:
+            return label, items, "No channel tag"
+
+        for item in channel.findall("item"):
+            title_el = item.find("title")
+            link_el = item.find("link")
+            pub_el = item.find("pubDate")
+            source_el = item.find("source")
+
+            title = title_el.text if title_el is not None and title_el.text else ""
+            link = link_el.text if link_el is not None and link_el.text else ""
+            pub_date = pub_el.text if pub_el is not None and pub_el.text else ""
+            
+            source = label
+            if source_el is not None and source_el.text:
+                source = source_el.text
+            elif " - " in title:
+                possible_source = title.rsplit(" - ", 1)[-1]
+                if len(possible_source) < 30:
+                    source = possible_source
+
+            title = clean_title(title)
+            dt = parse_date(pub_date)
+
+            items.append({
+                "title": title,
+                "link": link,
+                "source": source,
+                "dt": dt,
+                "pub_str": pub_date
+            })
+        return label, items, None
+    except Exception as e:
+        return label, items, str(e)
+
+def resolve_redirect(url):
+    try:
+        r = requests.head(url, headers=headers, allow_redirects=True, timeout=3)
+        return r.url
+    except Exception:
+        return url
 
 def get_news(quiet=False):
-    global _URL_CACHE
-    news_path = os.path.join(LOGS_DIR, "news.json")
-
     if "--reset" in sys.argv:
         if os.path.exists(news_path):
             os.remove(news_path)
-        print("history cleared.")
-        return "history cleared."
+        print("Reset seen news ledger.")
 
-    _URL_CACHE = {}
+    data = load_json()
+    seen = set(data.get("seen", []))
+    digest = data.get("digest", [])
 
-    # ── load store: {"seen": [hash, ...], "digest": [ {ts, new, total, text}, ... ]}
-    store = load_json(news_path, {})
-    if isinstance(store, list):                       # legacy bare-list format
-        store = {"seen": store, "digest": []}
-    seen = set(store.get("seen", []))
-    digest = store.get("digest", [])
+    results = []
+    errors = {}
+    now = datetime.now(timezone.utc)
+    local_today = datetime.now().date()
 
-    cutoff = datetime.now(timezone.utc) - timedelta(hours=MAX_AGE_HOURS)
-    seen_run, results, errors = set(), [], []
-
-    with ThreadPoolExecutor(max_workers=len(KEYWORDS)) as ex:
-        futs = {ex.submit(fetch, q): q for q in KEYWORDS}
-        for f in as_completed(futs):
-            q, items, err = f.result()
+    with ThreadPoolExecutor(max_workers=len(FEEDS)) as executor:
+        futures = [executor.submit(fetch_feed, label, url) for label, url in FEEDS]
+        for f in as_completed(futures):
+            label, items, err = f.result()
             if err:
-                errors.append((q, err)); continue
-            for it in items[:MAX_PER_QUERY]:
-                key = thash(it["title"])
-                if not it["title"] or key in seen_run:            continue
-                if it["dt"] and it["dt"] < cutoff:                continue
-                if blocked(it["title"]):                          continue
-                if not relevant(it["title"]):                     continue
-                if SAME_DAY_ONLY and it["dt"]:
-                    if it["dt"].astimezone().date() != datetime.now().astimezone().date():
+                errors[label] = err
+            feed_count = 0
+            for item in items:
+                # Recency filtering
+                if item["dt"]:
+                    age = (now - item["dt"]).total_seconds() / 3600
+                    if age > MAX_AGE_HOURS:
                         continue
-                seen_run.add(key)
-                it["query"] = q
-                it["hash"] = key
-                results.append(it)
+                    if SAME_DAY_ONLY and item["dt"].astimezone().date() != local_today:
+                        continue
+                
 
-    results.sort(key=lambda x: x["dt"] or datetime.min.replace(tzinfo=timezone.utc), reverse=True)
+                # Hash dedup
+                h = hashlib.md5(item["title"].encode("utf-8")).hexdigest()
+                item["hash"] = h
+                results.append(item)
+                feed_count += 1
+                if feed_count >= MAX_PER_FEED:
+                    break
 
-    if RESOLVE_LINKS:
-        todo = [r for r in results
-                if r["link"].split("/articles/")[-1].split("?")[0] not in _URL_CACHE]
-        with ThreadPoolExecutor(max_workers=RESOLVE_WORKERS) as ex:
-            futs = {ex.submit(decode_google_news_url, r["link"]): r for r in todo}
-            for f in as_completed(futs):
-                futs[f]["real_link"] = f.result()
-        for r in results:
-            r.setdefault("real_link", r["link"])
+    # Deduplicate within results
+    seen_hashes = set()
+    unique_results = []
+    for r in results:
+        if r["hash"] not in seen_hashes:
+            seen_hashes.add(r["hash"])
+            unique_results.append(r)
+    results = unique_results
+
+    # Resolve real links optionally
+    if RESOLVE_REAL_LINKS and results:
+        with ThreadPoolExecutor(max_workers=10) as executor:
+            future_to_item = {executor.submit(resolve_redirect, r["link"]): r for r in results}
+            for f in as_completed(future_to_item):
+                item = future_to_item[f]
+                item["real_link"] = f.result()
     else:
         for r in results:
             r["real_link"] = r["link"]
@@ -236,12 +201,12 @@ def get_news(quiet=False):
         link = r.get("real_link", "")
         if link and "news.google.com" not in link:
             out.append(f"         {link}")
+
     if errors:
-        out += ["", "-- fetch errors --"] + [f"  {q}: {e}" for q, e in errors]
+        out += ["", "-- fetch errors --"] + [f"  {q}: {e}" for q, e in errors.items()]
 
     text = "\n".join(out)
 
-    # ── persist: update seen hashes + append this run's digest (cap at 200) ──
     seen.update(r["hash"] for r in results)
     if show:
         digest.append({
@@ -249,8 +214,9 @@ def get_news(quiet=False):
             "new": len(new_items), "total": len(results), "text": text,
         })
         digest = digest[-200:]
-    save_json(news_path, {"seen": sorted(seen), "digest": digest})
 
+    save_json(news_path, {"seen": list(seen), "digest": digest})
+    
     result = text if show else f"(no new news in the last {MAX_AGE_HOURS}h)"
     if not quiet:
         print(result)

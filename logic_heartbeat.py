@@ -35,9 +35,9 @@ QUIET_SUBSTRINGS = [
 SCHEDULE_WINDOW_MINUTES = 30
 # Feature toggles for background monitoring (True to enable, False to disable)
 ENABLE_SCHEDULE_CHECK = True
-ENABLE_GMAIL_CHECK = True
+ENABLE_GMAIL_CHECK = False
 ENABLE_MESSENGER_CHECK = True
-ENABLE_PHONE_CHECK = True
+ENABLE_PHONE_CHECK = False
 
 MAX_SEEN = 500
 
