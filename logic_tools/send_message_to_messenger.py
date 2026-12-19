@@ -115,7 +115,8 @@ def launch_new_chrome():
         options.add_argument(f"user-data-dir={USER_DATA_DIR}")
         options.add_argument("--headless=new")
         options.add_argument("--disable-gpu")
-        options.add_argument("--window-size=1920,1080")
+        options.add_argument("--window-size=1920,1200")
+        options.add_argument("--start-maximized")
     else:
         options.add_experimental_option("detach", True)
         options.add_argument(f"user-data-dir={USER_DATA_DIR}")
@@ -603,7 +604,12 @@ def try_select_from_sidebar(driver, aliases):
                     By.CSS_SELECTOR, "a[href*='/t/'], a[role='link'], div[role='button']")
                 if sub:
                     target = sub[0]
-                driver.execute_script("arguments[0].click();", target)
+                driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", target)
+                time.sleep(0.2)
+                try:
+                    target.click()
+                except Exception:
+                    driver.execute_script("arguments[0].click();", target)
                 return title
         except Exception:
             continue

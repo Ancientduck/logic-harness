@@ -6,7 +6,6 @@ import win32gui
 import win32process
 import win32con
 
-from user_voice import get_voice
 from datetime import datetime
 
 
@@ -20,11 +19,11 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from openai import OpenAI,OpenAIError
-from activity_monitor import monitor
+from logic_modules.activity_monitor import monitor
 
 
 from tool_router import guess_tool
-import logic_voice
+from logic_audio_system import logic_voice
 
 import json
 
@@ -115,11 +114,7 @@ def clean_output(s, max_chars=3000):
             continue
         out_lines.append(line)
     out = "\n".join(out_lines).strip()
-    if len(out) > max_chars:
-        half = max_chars // 2
-        out = (out[:half]
-               + f"\n...[{len(out) - max_chars} chars truncated]...\n"
-               + out[-half:])
+
     return out
 # --- end clean_output ---
 # --- shim_env (patched) ---
@@ -398,6 +393,9 @@ class Base_AI():
         )
         self.monitor_thread.start()
         self.turn_count = 0
+
+        
+
     def clean_history(self):
         self.chat.clean_history()
         
@@ -457,7 +455,8 @@ class Base_AI():
         final_prompt = ''
         possible_tool = ''
         user_input = prompt
-        time_now = datetime.datetime.now().strftime("%I:%M %p")
+        time_now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
         activity_report = f"[ACTIVITY] {time_now} | " + self.activity_report
 
         def speak_current():
@@ -673,7 +672,7 @@ class Base_AI():
             "save": self.save_script,
             "search_net": self.search_net,
             "memory_manager": self.memory_manager,
-            "set_reminder": self.reminder,
+            "set_reminder": self.set_reminder,
             "dispatch": self.dispatch,
             "read_skill": self.read_skill,
             "read_credential": self.read_credential,
@@ -826,7 +825,7 @@ class Base_AI():
         try:
             script_dir = os.path.dirname(os.path.abspath(__file__))
             res = subprocess.run(
-                ["python", os.path.join(script_dir, "search_net.py"), search_quest],
+                ["python", os.path.join(script_dir, "logic_modules", "search_net.py"), search_quest],
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -1091,21 +1090,95 @@ class Base_AI():
         finally:
             if os.path.exists(temp_path):
                 os.unlink(temp_path)
-    
-    def reminder(self,args):
-        reminder_text = args[0] if args else "reminder set"
-        minutes = float(args[1] if len(args) > 1 else 1)
 
+    def start_logic_reminders(self):
+        import logic_reminders
 
-        def fire():
-            user_input_queue.put(
-                f'system:Reminder FIRED: {reminder_text}'
-            )
-        t = threading.Timer(minutes*60,fire)
-        t.daemon = True
-        t.start()
+        logic_reminders.clear_expired_reminders()
+        now = datetime.now()
+        reminders = logic_reminders.get_due_reminders()
+        if not reminders:
+            return ""
 
-        user_input_queue.put(f'Reminder set: {reminder_text} - {minutes} minutes')
+        missed = []
+
+        for reminder in reminders:
+            reminder_id = reminder["id"]
+            text = reminder["text"]
+            date_str = reminder["date"]
+            time_str = reminder["time"]
+
+            due_at = logic_reminders.parse_datetime(date_str, time_str)
+            if due_at is None:
+                continue
+
+            delay = (due_at - now).total_seconds()
+
+            if delay <= 0:
+                if reminder.get("next_launch"):
+                    missed.append(reminder)
+                else:
+                    logic_reminders.delete_reminder(reminder_id)
+            else:
+                def fire_reminder(rid=reminder_id, msg=text, d=date_str, t=time_str):
+                    user_input_queue.put(
+                        f"system:Reminder FIRED: {msg} , was set for {d} {t}, id:{rid}"
+                    )
+                    logic_reminders.delete_reminder(rid)
+
+                timer = threading.Timer(delay, fire_reminder)
+                timer.daemon = True
+                timer.start()
+
+        if missed:
+            if len(missed) == 1:
+                missed_msg = f"Missed Reminder FIRED: {missed[0]['text']}"
+            else:
+                lines = "\n".join(f"- {r['text']}" for r in missed)
+                missed_msg = f"Missed Reminders FIRED:\n{lines}"
+
+            logic_reminders.delete_reminder([r["id"] for r in missed])
+            return missed_msg
+
+        return ""
+        
+        
+    def set_reminder(self, args):
+        import logic_reminders
+
+        text, date, time_str = args[0], args[1], args[2]
+        next_launch = bool(args[3]) if len(args) > 3 else False
+
+        now = datetime.now()
+        today_str = now.strftime("%Y-%m-%d")
+        target_date = today_str if not date or date == "today" else date
+
+        due_at = logic_reminders.parse_datetime(target_date, time_str)
+        if due_at is None:
+            user_input_queue.put(f"Invalid reminder time: {target_date} {time_str}")
+            return
+
+        delay = (due_at - now).total_seconds()
+        if delay <= 0:
+            user_input_queue.put(f"Reminder time already passed: {text}")
+            return
+
+        reminder_id = logic_reminders.save_reminder(text, target_date, time_str, next_launch)
+
+        if target_date != today_str:
+            user_input_queue.put(f"Reminder saved for {target_date} {time_str}: {text}")
+            return
+
+        def fire_reminder(rid=reminder_id, msg=text):
+            user_input_queue.put(f"system:Reminder FIRED: {msg}")
+            logic_reminders.delete_reminder(rid)
+
+        timer = threading.Timer(delay, fire_reminder)
+        timer.daemon = True
+        timer.start()
+
+        minutes = delay / 60
+        user_input_queue.put(f"Reminder set: {text} - {minutes:.1f} minutes")
 
     def read_skill(self, args):
         name = args[0] if isinstance(args, list) and args else None
@@ -1143,7 +1216,7 @@ class Base_AI():
         from PIL import ImageGrab
 
         pg.mixer.init()
-        ss = pg.mixer.Sound('screenshot.wav')
+        ss = pg.mixer.Sound(os.path.join('logic_audio_system', 'screenshot.wav'))
         ss.play()
         question = 'explain this image in detail KEEP IT SHORT AND ACCURATE'
         if args and len(args[0].strip()) > 1:
@@ -1253,7 +1326,7 @@ class groq_ai():
         ]
         self.code_block = ''
     def get_time(self):
-        now = datetime.datetime.now()
+        now = datetime.now()
         print(now.strftime("%I:%M %p %B %d, %Y"))
         
     def call_groq(self,prompt):
@@ -1495,7 +1568,7 @@ restored = load_temp_history()
 
 
 
-import datetime
+
 
 from logic_tools.get_schedule import get_local_day_schedule
 
@@ -1601,7 +1674,7 @@ import logic_hall
 logic_hall.init_hall(user_input_queue)
 
 def start_monitor(name):
-    from messenger_chat_monitor import start_monitor_service
+    from logic_modules.messenger_chat_monitor import start_monitor_service
     global monitor_bot
     monitor_bot = start_monitor_service(name)
     print(f"[Monitor] Started watching {name}")
@@ -1681,38 +1754,102 @@ def _supervisor_main():
             break
 
 from logic_heartbeat import heart_beat_loop
-from personal_news import get_news
+from logic_modules.personal_news import get_news
         
 
     
 
 discard_next_script_result = False
+_bg_services_started = False
+
+
+def get_startup_prompt():
+    missed_reminders = logic_ai.start_logic_reminders()
+    if restored:
+        prompt = "system: SYSTEM RELOADED, any new code changes should work now"
+    else:
+        prompt = (
+            "system: user is online. Greet briefly. Mention news which are relevant, else ignore. "
+            "If the schedule below is already covered in the previous summary, "
+            "do not repeat those items, ask about user's current activity or mood instead.\n"
+            f"Previous session: {load_last_summary()} | "
+            f"Schedule: {get_local_day_schedule()} | "
+            f"last 24h news: {get_news()}"
+        )
+    if missed_reminders:
+        prompt += f"\n\n{missed_reminders}"
+    return prompt
+
+
+def poll_monitor_prompt():
+    if monitor_bot is None:
+        return None
+    injected = monitor_bot.get_injection()
+    if not injected:
+        return None
+    return (
+        "system: [Messenger] Msg returned, send reply via "
+        "send_message_to_messenger.py directly, don't ask. "
+        f"Chat context:\n{injected}"
+    )
+
+
+def discard_pending_script_results():
+    with user_input_queue.mutex:
+        kept = [
+            item for item in user_input_queue.queue
+            if not (isinstance(item, str) and (
+                item.startswith("SCRIPT_RESULT:")
+                or item.startswith("system:[THREAD")
+            ))
+        ]
+        user_input_queue.queue.clear()
+        user_input_queue.queue.extend(kept)
+
+
+def start_background_services():
+    global _bg_services_started
+    if _bg_services_started:
+        return
+    _bg_services_started = True
+    threading.Thread(target=heart_beat_loop, args=(user_input_queue,), daemon=True).start()
+
+
+def toggle_voice_mode():
+    global voice_mode
+    voice_mode = not voice_mode
+    return voice_mode
+
+
+def get_voice_mode():
+    return voice_mode
+
+
 def run_logic():
     global discard_next_script_result
+    startup_prompt = get_startup_prompt()
     if not restored:
         the_console.print("LOGIC: ", style=color_reply, end="", highlight=False)
-        for chunk in logic_ai.call_logic(
-        f"system: user is Online. Greet briefly. If schedule matches previous summary, ask about user's current activity or mood instead. Do not reference schedule items already known. Previous: {load_last_summary()}\nSchedule: {get_local_day_schedule()}\n relevant_news:{get_news()}"
-        ):
+        for chunk in logic_ai.call_logic(startup_prompt):
             the_console.print(chunk, style=color_reply, end="", highlight=False, markup=False)
         print('')
     else:
-        user_input_queue.put('system: System RELOADED')
+        user_input_queue.put(startup_prompt)
 
     threading.Thread(target=input_thread, daemon=True).start()
     #prompt_ready.set()
-    threading.Thread(target=heart_beat_loop,args=(user_input_queue,), daemon=True).start()
+    start_background_services()
     while True:
         prompt = None
 
         # Check injection first
-        if monitor_bot is not None:
-            injected = monitor_bot.get_injection()
-            if injected:
-                prompt = f"system: [Messenger] Msg returned, send reply via  send_message_to_messenger.py directly, don't ask. Chat context:\n{injected}"
-                print(f'\n[INJECTED] {prompt}')  
+        mon_prompt = poll_monitor_prompt()
+        if mon_prompt:
+            prompt = mon_prompt
+            print(f'\n[INJECTED] {prompt}')  
 
         if voice_mode:
+            from logic_audio_system.user_voice import get_voice
             prompt = get_voice()
             if prompt is not None:
                 print(prompt)

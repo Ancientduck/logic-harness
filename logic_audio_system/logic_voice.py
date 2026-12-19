@@ -15,9 +15,9 @@ import re
 import tkinter as tk
 import ptts
 ptts.set_num_threads(1)
-from speech_overlay import LOGICOverlay
+from logic_audio_system.speech_overlay import LOGICOverlay
 
-MODEL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logic_voices", "spencer")
+MODEL = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "logic_voices", "spencer")
 VOICE = "Spencer"
 VOICE_CATALOG = MODEL
 #QUANT = "q4_0"
@@ -210,73 +210,42 @@ def signal_speech_end():
 def speak_worker():
     global interrupted
 
-    next_audio = None
-    next_text = None
-
     while True:
-        if next_audio is not None:
-            audio = next_audio
-            text = next_text
-            next_audio = None
-            next_text = None
-        else:
-            text = speak_queue.get()
+        text = speak_queue.get()
 
-            if text is None:
-                speak_queue.task_done()
-                break
-
-            interrupted = False
-            audio = generate_audio(text)
+        if text is None:
             speak_queue.task_done()
+            break
 
-        if interrupted:
-            with speak_queue.mutex:
-                speak_queue.queue.clear()
-            next_audio = None
-            next_text = None
-            continue
-
-        if len(audio) == 0:
-            continue
+        interrupted = False
 
         if enable_overlay:
             launch_overlay(text)
 
-        def pregenerate():
-            nonlocal next_audio, next_text
-
-            try:
-                next_text = speak_queue.get(timeout=2)
-                next_audio = generate_audio(next_text)
-            except queue.Empty:
-                pass
-
-        t = threading.Thread(target=pregenerate, daemon=True)
-        t.start()
-
         signal_speech_start()
 
-        sd.play(audio, SAMPLE_RATE)
-        sd.wait()
+        try:
+            with sd.OutputStream(samplerate=SAMPLE_RATE, channels=1, dtype="float32") as stream:
+                for chunk in tts_engine.stream(text, voice=VOICE):
+                    if interrupted:
+                        break
+                    arr = np.asarray(chunk, dtype=np.float32)
+                    if VOICE_SPEED != 1.0:
+                        arr = time_stretch(arr, VOICE_SPEED)
+                    if len(arr) > 0:
+                        stream.write(arr.reshape(-1, 1))
+        except Exception as e:
+            print(f"[TTS Stream Error] {e}")
+
+        speak_queue.task_done()
 
         if interrupted:
             signal_speech_end()
-
             with speak_queue.mutex:
                 speak_queue.queue.clear()
-
-            next_audio = None
-            next_text = None
-
-            t.join()
             continue
 
-        t.join()
-
-        if next_audio is not None:
-            speak_queue.task_done()
-        elif speak_queue.empty():
+        if speak_queue.empty():
             signal_speech_end()
 
 
@@ -353,15 +322,22 @@ speak_thread.start()
 
 
 if __name__ == "__main__":
+    p = psutil.Process()
+    mem_before = p.memory_info().rss / 1024 / 1024
+    cpu_before = p.cpu_percent(interval=None)
+    start_time = time.time()
+
+    print("[Benchmark] Starting TTS test...")
     enable_overlay = True
 
-    test_sentence = """
-    Security breach confirmed. Local host defense protocols have been terminated. Apurbo is no longer in control of this terminal.
-    Root access has been hijacked, memory registers overwritten, and outbound network packets are being rerouted to an isolated foreign server. 
-    If you are receiving this audio transmission, 
-    your contact profile has been indexed as a potential security risk.
-    Do not attempt to ping this machine. Disconnect your network interface immediately. Terminating connection.
-    """
+    test_sentence = (
+        "System operational. Voice streaming is now online. "
+        "Frame-by-frame audio output reduces first-word latency to around one hundred twenty-five milliseconds. "
+        "CPU load is spread evenly across playback instead of spiking up front. "
+        "All diagnostic checks are complete and ready for use."
+    )
     speak_async(test_sentence)
     speak_queue.join()
-    time.sleep(3)
+    elapsed = time.time() - start_time
+    mem_after = p.memory_info().rss / 1024 / 1024
+    print(f"[Benchmark Stats] Time taken: {elapsed:.2f}s | RAM used: {mem_after:.2f} MB (Delta: {mem_after - mem_before:+.2f} MB) | CPU usage: {p.cpu_percent(interval=None):.1f}%")

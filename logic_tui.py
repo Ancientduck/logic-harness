@@ -652,6 +652,12 @@ hall_stream_queue = queue.Queue()
 
 def _discard_pending_script_results() -> None:
     """Remove SCRIPT_RESULT / THREAD results currently sitting in user_input_queue."""
+    if USE_REAL and logic_module_ref and hasattr(logic_module_ref, "discard_pending_script_results"):
+        try:
+            logic_module_ref.discard_pending_script_results()
+            return
+        except Exception:
+            pass
     if user_input_queue is None:
         return
     try:
@@ -3244,11 +3250,14 @@ class LogicTUI(App):
         self._send_system_greeting()
         self.set_interval(HALL_DRAIN_INTERVAL, self._drain_hall_stream_queue)
         self.set_interval(0.25, self._background_poll)
-        try:
 
-            from logic_heartbeat import heart_beat_loop
+        try:
             threading.Thread(target=self._voice_listen_loop, daemon=True).start()
-            threading.Thread(target=heart_beat_loop,args=(user_input_queue,), daemon=True).start()
+            if USE_REAL and logic_module_ref and hasattr(logic_module_ref, "start_background_services"):
+                logic_module_ref.start_background_services()
+            elif USE_REAL:
+                from logic_heartbeat import heart_beat_loop
+                threading.Thread(target=heart_beat_loop, args=(user_input_queue,), daemon=True).start()
         except Exception as e:
             sys.stderr.write(f"[TUI] daemon thread start failed: {e}\n")
 
@@ -3525,27 +3534,24 @@ class LogicTUI(App):
 
     @work(exclusive=True, thread=True, group="logic_stream")
     def _send_system_greeting(self) -> None:
-        from personal_news import get_news
         worker = get_current_worker()
         self._active_stream_worker = worker
         self.call_from_thread(self._set_processing, True)
         msg = self.call_from_thread(self._mount_chat_msg, "LOGIC", "")
 
-        if getattr(logic_module_ref, "restored", False):
-            self.call_from_thread(self._set_spinner, "Resuming...")
-            prompt = (
-                "system: SYSTEM RELOADED, any new code changes should work now"
-            )
+        is_restored = bool(getattr(logic_module_ref, "restored", False))
+        self.call_from_thread(
+            self._set_spinner,
+            "Resuming..." if is_restored else "Initializing system...",
+        )
+
+        if USE_REAL and logic_module_ref and hasattr(logic_module_ref, "get_startup_prompt"):
+            prompt = logic_module_ref.get_startup_prompt()
         else:
-            self.call_from_thread(self._set_spinner, "Initializing system...")
             prompt = (
-                "system: user is online. Greet briefly along with relevant news. "
-                "If the schedule below is already covered in the previous summary, "
-                "do not repeat those items — ask about the user's current activity "
-                "or mood instead. "
+                "system: user is online. Greet briefly. "
                 f"Previous session: {load_last_summary()} | "
-                f"Schedule: {get_local_day_schedule()} | "
-                f"Relevant news:{get_news()} "
+                f"Schedule: {get_local_day_schedule()}"
             )
 
         try:
@@ -3945,7 +3951,7 @@ class LogicTUI(App):
         get_voice_fn = getattr(logic_module_ref, "get_voice", None) if logic_module_ref else None
         if get_voice_fn is None:
             try:
-                from user_voice import get_voice as get_voice_fn  # type: ignore
+                from logic_audio_system.user_voice import get_voice as get_voice_fn  # type: ignore
             except Exception:
                 get_voice_fn = None
         if get_voice_fn is None or user_input_queue is None:
@@ -3988,18 +3994,26 @@ class LogicTUI(App):
             except queue.Empty:
                 pass
 
-        mb = getattr(logic_module_ref, "monitor_bot", None) if logic_module_ref else None
-        if mb is not None:
+        if USE_REAL and logic_module_ref and hasattr(logic_module_ref, "poll_monitor_prompt"):
             try:
-                injected = mb.get_injection()
+                mon_prompt = logic_module_ref.poll_monitor_prompt()
             except Exception:
-                injected = None
-            if injected:
-                self._enqueue_or_dispatch(
-                    "system: [Messenger] Msg returned, send reply via "
-                    "send_message_to_messenger.py directly, don't ask. "
-                    f"Chat context:\n{injected}"
-                )
+                mon_prompt = None
+            if mon_prompt:
+                self._enqueue_or_dispatch(mon_prompt)
+        else:
+            mb = getattr(logic_module_ref, "monitor_bot", None) if logic_module_ref else None
+            if mb is not None:
+                try:
+                    injected = mb.get_injection()
+                except Exception:
+                    injected = None
+                if injected:
+                    self._enqueue_or_dispatch(
+                        "system: [Messenger] Msg returned, send reply via "
+                        "send_message_to_messenger.py directly, don't ask. "
+                        f"Chat context:\n{injected}"
+                    )
 
         if not self.is_processing and self._pending_prompts:
             self._flush_pending_prompts()

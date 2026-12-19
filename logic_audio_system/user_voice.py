@@ -11,7 +11,7 @@ load_dotenv()
 from scipy import signal
 from groq import Groq
 
-import logic_voice   # your existing module
+from logic_audio_system import logic_voice   # your existing module
 
 # ============================================================
 # CONFIG  (tuned for better accuracy)
@@ -293,7 +293,7 @@ def get_voice() -> str | None:
 
             # Echo gate: if this transcript is my own last TTS line, drop it.
             try:
-                import logic_voice as _lv
+                from logic_audio_system import logic_voice as _lv
                 last = (getattr(_lv, "LAST_SPOKEN", "") or "").strip().lower()
                 if last:
                     norm = lambda s: " ".join(s.lower().split())

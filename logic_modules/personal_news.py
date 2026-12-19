@@ -44,7 +44,7 @@ SHOW_SEEN = True            # False = show all fetched within window, True = onl
 MAX_PER_FEED = 3            # max stories to keep per feed
 # -----------------------------
 
-news_path = os.path.join(os.path.dirname(__file__), "personal_news.json")
+news_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "logs/personal_news.json")
 headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) LogicNews/2.0"}
 
 def load_json():

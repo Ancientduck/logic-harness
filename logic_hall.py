@@ -467,7 +467,7 @@ class Base_AI():
         try:
             script_dir = os.path.dirname(os.path.abspath(__file__))
             res = subprocess.run(
-                ["python", os.path.join(script_dir, "search_net.py"), search_quest],
+                ["python", os.path.join(script_dir, "services", "search_net.py"), search_quest],
                 capture_output=True,
                 text=True,
                 timeout=45,

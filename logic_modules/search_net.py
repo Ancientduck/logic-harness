@@ -35,7 +35,7 @@ STOPWORDS = {
     "things", "to", "up", "want", "wants", "way", "what", "where", "which", "who", "why",
     "will", "with", "would", "you", "your",
 }
-HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36"}
+HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36", "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8", "Accept-Language": "en-US,en;q=0.5"}
 
 
 # ---------- word matching ----------
@@ -83,17 +83,21 @@ def _is_video(url):
 
 def query_variants(query):
     kw = " ".join(keywords(query))
-    return list(dict.fromkeys(v.strip() for v in (query, kw, f"{kw} wiki guide", f"{kw} reddit") if v.strip()))
+    return list(dict.fromkeys(v for v in (query, kw) if v))
 
 
 def search_once(query, n):
-    for backend in ("auto", "google, brave, bing"):
-        try:
-            hits = DDGS(timeout=10).text(query, region="us-en", max_results=n, backend=backend)
-            if hits:
-                return hits
-        except Exception as e:
-            print(f"search failed ({backend}): {e}", file=sys.stderr)
+    import time
+    for attempt in range(2):
+        for backend in ("auto", "google", "brave", "bing"):
+            try:
+                hits = DDGS(timeout=10).text(query, region="us-en", max_results=n, backend=backend)
+                if hits:
+                    return hits
+            except Exception as e:
+                print(f"search failed ({backend}) attempt {attempt+1}: {e}", file=sys.stderr)
+        if attempt == 0:
+            time.sleep(2)
     return []
 
 
@@ -102,7 +106,7 @@ def search(query, n=MAX_RESULTS):
     kws, prs, merged = keywords(query), phrases(query), {}
     variants = query_variants(query)
     with ThreadPoolExecutor(len(variants)) as pool:
-        for hits in pool.map(lambda q: search_once(q, n), variants):
+        for hits in pool.map(lambda q: search_once(q, n * 3), variants):
             for h in hits:
                 url = (h.get("href") or "").strip()
                 host = _host(url)
@@ -120,7 +124,7 @@ def search(query, n=MAX_RESULTS):
         text = f"{title} {d['highlights'][0].lower()} {d['url'].lower()}"
         d["score"] = (d["seen"] * 1.5 + sum(idf[k] for k in kws if has_word(text, k))
                       + sum(idf[k] for k in kws if has_word(title, k)) + sum(2.0 for p in prs if p in text))
-    return sorted(docs, key=lambda d: -d["score"])[:n]
+    return sorted(docs, key=lambda d: -d["score"])[:n * 2]
 
 
 # ---------- downloading a page ----------
@@ -215,11 +219,18 @@ def best_passages(blocks, weights, max_chars, prs=()):
     scored = sorted(((block_score(b, weights, prs), i) for i, b in enumerate(blocks)), key=lambda s: (-s[0], s[1]))
     chosen, total = set(), 0
     for rank, (score, i) in enumerate(scored):
-        if score < 0.4 * scored[0][0] or score == 0:   # skip blocks that only match the common words
+        if score == 0 or (score < 0.25 * scored[0][0] and total > max_chars * 0.5):
             break
-        near = (i - 1, i, i + 1) if rank < 3 else (i, i + 1) if (blocks[i].endswith(":") or len(blocks[i]) < 120) else (i,)
+        near = (i - 1, i, i + 1, i + 2) if rank < 3 else (i, i + 1) if (blocks[i].endswith(":") or len(blocks[i]) < 120) else (i,)
         for idx in near:
             if 0 <= idx < len(blocks) and idx not in chosen and total + len(blocks[idx]) + 1 <= max_chars:
+                chosen.add(idx)
+                total += len(blocks[idx]) + 1
+    if total < max_chars * 0.6 and scored:
+        # Fill remaining budget with contiguous body blocks after the top-scoring block
+        top_i = scored[0][1]
+        for idx in range(top_i + 1, len(blocks)):
+            if idx not in chosen and len(blocks[idx]) > 30 and total + len(blocks[idx]) + 1 <= max_chars:
                 chosen.add(idx)
                 total += len(blocks[idx]) + 1
     for i in sorted(chosen):                                  # a block ending in ":" introduces a list: keep the list
@@ -241,7 +252,12 @@ def best_line(blocks, weights, prs=()):
 def web_research(query, max_results=MAX_RESULTS, fetch_pages=FETCH_PAGES, **_ignored):
     kws, prs = keywords(query), phrases(query)
     hits = search(query, max_results)
-    candidates = [h for h in hits if not _is_pdf(h["url"]) and not _is_video(h["url"])][:fetch_pages]
+    # Sort hits by snippet keyword match before choosing candidates to fetch
+    kws_lower = [w.lower() for w in kws]
+    hits.sort(key=lambda h: sum(1 for kw in kws_lower if kw in (h.get('title', '') + ' ' + ' '.join(h.get('highlights', []))).lower()), reverse=True)
+    valid_hits = [h for h in hits if not _is_pdf(h["url"]) and not _is_video(h["url"])]
+    # Fetch all valid hits up to max_results so page_score can evaluate them properly
+    candidates = valid_hits[:max_results]
 
     with ThreadPoolExecutor(max(len(candidates), 1)) as pool:
         all_blocks = list(pool.map(lambda h: fetch_blocks(h["url"]), candidates))
@@ -249,15 +265,22 @@ def web_research(query, max_results=MAX_RESULTS, fetch_pages=FETCH_PAGES, **_ign
 
     scored = sorted(((page_score(b, weights, prs), h, b) for h, b in zip(candidates, all_blocks) if b),
                     key=lambda s: -s[0])
-    pages, used = [], set()
-    for rank, (score, hit, blocks) in enumerate(scored[:2]):
-        if rank == 1 and score < 0.6 * scored[0][0]:       # runner-up only counts if it is nearly as good
+    pages, used, used_domains = [], set(), set()
+    for score, hit, blocks in scored:
+        domain = urlparse(hit["url"]).netloc.lower().removeprefix("www.")
+        if domain in used_domains:
+            continue
+        rank = len(pages)
+        if rank == 1 and score < 0.5 * scored[0][0]:       # runner-up only counts if it is reasonably good
             break
         text = " ".join(blocks)
         pages.append({"title": hit["title"], "url": hit["url"],
                       "content": best_passages(blocks, weights, DEEP_CHARS if rank == 0 else SECOND_CHARS, prs),
                       "missing_terms": [k for k in kws if not has_word(text, k)]})
         used.add(hit["url"])
+        used_domains.add(domain)
+        if len(pages) == 2:
+            break
 
     # everything else: the best line of the page if we downloaded it, else the search-engine snippet
     lines = {h["url"]: best_line(b, weights, prs) for h, b in zip(candidates, all_blocks) if b}

@@ -63,7 +63,7 @@ def get_idle_duration_seconds() -> float:
 
 
 
-from messenger_chat_monitor import MessengerBot
+from logic_modules.messenger_chat_monitor import MessengerBot
 
 chat_bot = None
 
@@ -243,10 +243,10 @@ class Heart:
         try:
             out = self._run_script("read_messenger_unread_messages.py", timeout=30)
             if self._is_error(out) or "error" in out.lower() or "not found" in out.lower():
-                return f"{out}\n(Note: If Messenger is not configured or signed in, ask LOGIC to set ENABLE_MESSENGER_CHECK = False in logic_heartbeat.py)"
+                return f"{out}\n(Note: If Messenger is not configured or signed in, ask LOGIC to set ENABLE_MESSENGER_CHECK = True in logic_heartbeat.py)"
             return out
         except Exception as e:
-            return f"Messenger check failed: {e}. Ask LOGIC to set ENABLE_MESSENGER_CHECK = False in logic_heartbeat.py if unconfigured."
+            return f"Messenger check failed: {e}. Ask LOGIC to set ENABLE_MESSENGER_CHECK = True in logic_heartbeat.py if unconfigured."
 
     def check_phone(self) -> str:
         if not ENABLE_PHONE_CHECK:

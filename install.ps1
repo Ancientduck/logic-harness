@@ -8,15 +8,21 @@
 #    LOGIC's OWN private Python 3.13 into <LOGIC>\python. Any Python already
 #    on the PC (old OR brand new) is never touched, and nothing is added to
 #    PATH or the registry for it, so it can never break LOGIC's dependencies.
-#  - Python packages are installed with uv (parallel + cached = very fast),
+#  - Python packages are installed with uv (parallel, NO cache kept on disk),
 #    wheel-only (--no-build), so a C compiler is never needed. If uv fails
 #    the installer falls back to pip automatically.
 #  - Prefers requirements.lock (exact pinned versions) over requirements.txt
 #  - Installs Everything + its es.exe command-line tool (same folder, on PATH)
 #  - Python packages can be installed fully offline: put .whl files in a
-#    "wheels" folder inside the LOGIC folder (Chromium/npm/winget still
+#    "wheels" folder inside the LOGIC folder (npm/winget still
 #    need internet).
-#  - Start LOGIC afterwards with start_logic.bat (it ships in the repo).
+#  - Never installs a browser (no Chrome / Chromium / Playwright browsers).
+#  - Checks before every install and skips whatever is already present
+#    (Git, Node/npm, 9Router, Everything, es.exe, uv, private Python).
+#  - Creates the 'logic' terminal command right after the Python packages,
+#    so it exists even if a later step (9Router / Everything) fails.
+#  - Start LOGIC afterwards by typing  logic  in a NEW terminal, or run
+#    start_logic.bat (it ships in the repo).
 #
 #  Usage:
 #    Right-click -> Run with PowerShell
@@ -31,6 +37,12 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference   = 'SilentlyContinue'
+
+# Never download a browser, and never keep package caches on disk.
+$env:PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD = '1'
+$env:PUPPETEER_SKIP_DOWNLOAD          = '1'
+$env:PUPPETEER_SKIP_CHROMIUM_DOWNLOAD = '1'
+$env:UV_NO_CACHE                      = '1'
 
 # --- Bundled Python via uv (astral-sh) -------------------------------
 # uv downloads a standalone CPython (python-build-standalone) into the LOGIC folder.
@@ -60,13 +72,24 @@ function Test-IsAdmin {
 }
 
 function Add-UserPath([string]$Directory) {
-    if (-not $Directory -or -not (Test-Path $Directory)) { return }
-    $existing = [Environment]::GetEnvironmentVariable('Path', 'User')
-    $parts = @($existing -split ';' | Where-Object { $_ })
-    if (-not ($parts | Where-Object { $_.TrimEnd('\') -ieq $Directory.TrimEnd('\') })) {
-        $newPath = (@($parts) + $Directory) -join ';'
-        [Environment]::SetEnvironmentVariable('Path', $newPath, 'User')
-        Write-Host "Added to your user PATH: $Directory" -ForegroundColor Green
+    # Appends $Directory to the USER Path without flattening existing %VAR% entries.
+    if (-not $Directory -or -not (Test-Path -LiteralPath $Directory)) { return }
+    $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+    try {
+        $existing = [string]$key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        $parts = @($existing -split ';' | Where-Object { $_ })
+        $want  = [Environment]::ExpandEnvironmentVariables($Directory).TrimEnd('\')
+        $has   = $parts | Where-Object { [Environment]::ExpandEnvironmentVariables($_).TrimEnd('\') -ieq $want }
+        if (-not $has) {
+            $newPath = (@($parts) + $Directory) -join ';'
+            $key.SetValue('Path', $newPath, [Microsoft.Win32.RegistryValueKind]::ExpandString)
+            # Setting + clearing a throw-away variable makes Windows broadcast the environment change.
+            [Environment]::SetEnvironmentVariable('LOGIC_PATH_REFRESH', '1', 'User')
+            [Environment]::SetEnvironmentVariable('LOGIC_PATH_REFRESH', $null, 'User')
+            Write-Host "Added to your user PATH: $Directory" -ForegroundColor Green
+        }
+    } finally {
+        $key.Close()
     }
 }
 
@@ -85,7 +108,7 @@ function Test-FileSha256([string]$Path, [string]$ExpectedUpper) {
     return ($h -eq $ExpectedUpper)
 }
 
-function Invoke-Download([string]$Url, [string]$Dest, [string]$Label = 'embedded Python') {
+function Invoke-Download([string]$Url, [string]$Dest, [string]$Label = 'file') {
     # Tries curl.exe (ships with Win10+) then Invoke-WebRequest, 3 rounds.
     for ($i = 1; $i -le 3; $i++) {
         try {
@@ -116,7 +139,7 @@ function Find-BundledPython {
     # Newest python.exe that uv placed under <LOGIC>\python\cpython-3.13*, or $null.
     if (-not $PY_DIR -or -not (Test-Path -LiteralPath $PY_DIR)) { return $null }
     $dirs = @(Get-ChildItem -LiteralPath $PY_DIR -Directory -Filter 'cpython-3.13*' -ErrorAction SilentlyContinue |
-              Sort-Object Name -Descending)
+              Sort-Object -Property @{ Expression = { if ($_.Name -match 'cpython-(\d+\.\d+\.\d+)') { [version]$Matches[1] } else { [version]'0.0.0' } }; Descending = $true })
     foreach ($d in $dirs) {
         $exe = Join-Path $d.FullName 'python.exe'
         if (Test-Path -LiteralPath $exe -PathType Leaf) { return $exe }
@@ -204,24 +227,24 @@ function Initialize-BundledPython([string]$PythonExe) {
 }
 
 function Refresh-Path {
-    # Re-reads PATH from the registry so freshly installed software (Python,
-    # Node, winget installs...) works in THIS session - no PC restart needed.
+    # Re-reads PATH from the registry so freshly installed software (Node, winget
+    # installs...) works in THIS session - no PC restart needed. Removes duplicates.
     $machine = [Environment]::GetEnvironmentVariable('Path', 'Machine')
     $user    = [Environment]::GetEnvironmentVariable('Path', 'User')
-    $env:Path = (@($machine, $user, $env:Path) -join ';')
-    $extras = @(
-        "$env:ProgramFiles\nodejs",
-        "$env:APPDATA\npm",
-        "$env:LOCALAPPDATA\Programs\Python\Python313",
-        "$env:LOCALAPPDATA\Programs\Python\Python313\Scripts",
-        "$env:ProgramFiles\Python313",
-        "$env:ProgramFiles\Python313\Scripts"
-    )
-    foreach ($p in $extras) {
-        if ($p -and (Test-Path $p) -and (($env:Path -split ';') -notcontains $p)) {
-            $env:Path += ";$p"
-        }
+    $extras  = @("$env:ProgramFiles\nodejs", "$env:APPDATA\npm")
+    $all     = @((@($machine, $user, $env:Path) -join ';') -split ';') + $extras
+    $seen    = @{}
+    $keep    = New-Object System.Collections.Generic.List[string]
+    foreach ($p in $all) {
+        $p = "$p".Trim()
+        if (-not $p) { continue }
+        $k = $p.TrimEnd('\').ToLowerInvariant()
+        if ($seen.ContainsKey($k)) { continue }
+        if (($extras -contains $p) -and -not (Test-Path -LiteralPath $p)) { continue }
+        $seen[$k] = $true
+        $keep.Add($p)
     }
+    $env:Path = $keep -join ';'
 }
 
 function Exit-Installer([int]$Code) {
@@ -307,6 +330,7 @@ function Resolve-InstallRoot([string]$Requested) {
         $problem = $null
         $full    = $null
         try { $full = [System.IO.Path]::GetFullPath($pick) } catch { $problem = "'$pick' is not a valid folder path." }
+        if ($full -and $full -match '^[A-Za-z]:\\$') { $full = Join-Path $full 'logic-harness' }
         if (-not $problem) {
             if ($full -notmatch '^[A-Za-z]:\\') { $problem = 'Please use a full path that starts with a drive letter, for example D:\logic-harness.' }
             elseif (-not (Test-Path -LiteralPath $full.Substring(0, 3))) { $problem = "Drive $($full.Substring(0, 2)) does not exist on this PC." }
@@ -336,11 +360,10 @@ function Invoke-PipInstall([string]$PythonExe, [string[]]$PyPrefix, [string]$Req
         Write-Host 'To make every install identical, run this on your working PC and commit the file:  python -m pip freeze > requirements.lock' -ForegroundColor Yellow
     }
 
-    # 1) uv: parallel downloads + cache, far faster than pip. --no-build = wheels only (no compiler needed).
+    # 1) uv: parallel downloads, far faster than pip. --no-build = wheels only (no compiler needed).
     $ok = $false
     $uv = Get-UvExe
     if ($uv) {
-        $env:UV_LINK_MODE = 'copy'   # LOGIC and uv's cache may be on different drives
         if ($hasWheels) {
             Write-Host "Offline mode: installing wheels from $wheelsDir (PyPI will NOT be contacted)." -ForegroundColor Green
             & $uv pip install --python $PythonExe --no-build --no-index --find-links "$wheelsDir" -r $ReqFile
@@ -355,30 +378,55 @@ function Invoke-PipInstall([string]$PythonExe, [string[]]$PyPrefix, [string]$Req
 
     # 2) Fallback: classic pip (the previous behaviour).
     if (-not $ok) {
-        if (-not $hasWheels) {
-            & $PythonExe @PyPrefix -m pip install --upgrade pip
-            if ($LASTEXITCODE -ne 0) { Write-Host 'Could not upgrade pip - continuing with the version bundled in the runtime.' -ForegroundColor Yellow }
-        }
         if ($hasWheels) {
-            & $PythonExe @PyPrefix -m pip install --no-index --find-links "$wheelsDir" --only-binary=:all: -r $ReqFile
+            & $PythonExe @PyPrefix -m pip install --no-cache-dir --no-index --find-links "$wheelsDir" --only-binary=:all: -r $ReqFile
         } else {
-            & $PythonExe @PyPrefix -m pip install --only-binary=:all: -r $ReqFile
+            & $PythonExe @PyPrefix -m pip install --no-cache-dir --only-binary=:all: -r $ReqFile
         }
         if ($LASTEXITCODE -ne 0) { throw 'Python dependencies installation failed. Review the error above.' }
     }
 }
 
-function Invoke-WingetInstall([string]$Id, [string]$Name) {
+function Invoke-WingetInstall([string]$Id, [string]$Name, [string]$Scope = '') {
     $winget = Get-Command winget.exe -ErrorAction SilentlyContinue
     if (-not $winget) {
         throw "winget is unavailable. Install $Name manually, then run this installer again."
     }
     Write-Host "Installing $Name using winget..."
-    & $winget.Source install --id $Id --exact --silent --accept-package-agreements --accept-source-agreements --disable-interactivity
+    $wingetArgs = @('install', '--id', $Id, '--exact', '--silent', '--accept-package-agreements', '--accept-source-agreements', '--disable-interactivity')
+    if ($Scope) { $wingetArgs += @('--scope', $Scope) }
+    & $winget.Source @wingetArgs
     $code = $LASTEXITCODE
     if ($code -ne 0) {
         Write-Host "winget returned exit code $code; checking whether $Name is nevertheless installed..." -ForegroundColor Yellow
     }
+}
+
+function Get-EverythingExe {
+    # Finds an existing Everything install wherever it is: running process, Program Files,
+    # per-user folder, PATH, or the uninstall registry entry. Returns $null if none.
+    $cand = New-Object System.Collections.Generic.List[string]
+    foreach ($proc in @(Get-Process -Name 'Everything' -ErrorAction SilentlyContinue)) {
+        try { if ($proc.Path) { $cand.Add($proc.Path) } } catch { }
+    }
+    $cand.Add((Join-Path $env:ProgramFiles 'Everything\Everything.exe'))
+    if (${env:ProgramFiles(x86)}) { $cand.Add((Join-Path ${env:ProgramFiles(x86)} 'Everything\Everything.exe')) }
+    $cand.Add((Join-Path $env:LOCALAPPDATA 'Programs\Everything\Everything.exe'))
+    $onPath = Get-Command Everything.exe -ErrorAction SilentlyContinue
+    if ($onPath) { $cand.Add($onPath.Source) }
+    foreach ($root in @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+                        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
+                        'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*')) {
+        foreach ($e in @(Get-ItemProperty -Path $root -ErrorAction SilentlyContinue |
+                         Where-Object { $_.Publisher -like '*voidtools*' -and $_.DisplayName -like 'Everything*' })) {
+            if ($e.InstallLocation) { $cand.Add((Join-Path $e.InstallLocation 'Everything.exe')) }
+            if ($e.DisplayIcon)     { $cand.Add((($e.DisplayIcon -replace ',-?\d+$', '').Trim('"'))) }
+        }
+    }
+    foreach ($c in $cand) {
+        if ($c -and ((Split-Path -Leaf $c) -like 'Everything*.exe') -and (Test-Path -LiteralPath $c -PathType Leaf)) { return $c }
+    }
+    return $null
 }
 
 # ----------------------------------------------------------------------
@@ -439,7 +487,7 @@ try {
     # ---------------------------------------------------------------
     # 0/8 Ensure the logic-harness repo is present
     # ---------------------------------------------------------------
-    Write-Section '0/8 Choose install location and get the logic-harness repository'
+    Write-Section '1/8 Choose install location and get the logic-harness repository'
 
     $REPO_URL  = 'https://github.com/Ancientduck/logic-harness.git'
     $REPO_NAME = 'logic-harness'
@@ -478,7 +526,7 @@ try {
             $git = Get-Command git.exe -ErrorAction SilentlyContinue
             if (-not $git) {
                 Write-Host 'Git not found - installing Git for Windows via winget...' -ForegroundColor Yellow
-                Invoke-WingetInstall -Id 'Git.Git' -Name 'Git'
+                Invoke-WingetInstall -Id 'Git.Git' -Name 'Git' -Scope 'user'
                 Refresh-Path
                 $git = Get-Command git.exe -ErrorAction SilentlyContinue
                 if (-not $git) {
@@ -489,12 +537,7 @@ try {
             if (Test-Path -LiteralPath $cloneTarget) {
                 $items = @(Get-ChildItem -LiteralPath $cloneTarget -Force -ErrorAction SilentlyContinue)
                 if ($items.Count -gt 0) {
-                    if (Test-Path -LiteralPath (Join-Path $cloneTarget '.git')) {
-                        Write-Host "Removing incomplete earlier clone: $cloneTarget" -ForegroundColor Yellow
-                        Remove-Item -LiteralPath $cloneTarget -Recurse -Force -ErrorAction SilentlyContinue
-                    } else {
-                        throw "The folder '$cloneTarget' already exists and does not look like LOGIC. Delete it or choose another install folder, then rerun."
-                    }
+                    throw "The folder '$cloneTarget' is not empty and is not a complete LOGIC folder (it needs requirements.txt and logic_tui.py). Nothing was deleted. Fix or remove it yourself, or choose another install folder, then rerun."
                 }
             }
 
@@ -533,7 +576,7 @@ try {
     }
 
     # ---------------------------------------------------------------
-    Write-Section '1/8 Private Python 3.13 (installed with uv into the LOGIC folder)'
+    Write-Section '2/8 Private Python 3.13 (installed with uv into the LOGIC folder)'
     Write-Host "LOGIC uses its own Python in $PY_DIR so its libraries always match. Python versions already on this PC are left alone." -ForegroundColor Gray
     Refresh-Path
     $appPython   = Get-EmbeddedPython
@@ -548,49 +591,95 @@ try {
     Write-Host "Using LOGIC's private Python $v" -ForegroundColor Green
 
     # ---------------------------------------------------------------
-    Write-Section '2/8 Node.js LTS and npm'
-    if (-not (Get-Command npm.cmd -ErrorAction SilentlyContinue)) {
+    Write-Section '3/8 Python dependencies (uv, wheel-only, no cache, compiler-free)'
+    Invoke-PipInstall -PythonExe $appPython -PyPrefix $appPyPrefix -ReqFile $requirements
+    Write-Host 'Python dependencies installed (packages already present are left as they are).' -ForegroundColor Green
+
+    # ---------------------------------------------------------------
+    Write-Section '4/8 Install the logic command'
+    $binDir = Join-Path $env:LOCALAPPDATA 'LOGIC\bin'
+    New-Item -ItemType Directory -Path $binDir -Force | Out-Null
+    $shim    = Join-Path $binDir 'logic.cmd'
+    $pyHome  = Split-Path -Parent $appPython
+    $uvExe   = Get-UvExe
+    $uvHome  = if ($uvExe) { Split-Path -Parent $uvExe } else { $UV_DIR }
+    $shimLines = @(
+        '@echo off',
+        'setlocal',
+        "set `"PYDIR=$pyHome`"",
+        "set `"PATH=%PYDIR%;%PYDIR%\Scripts;$uvHome;%PATH%`"",
+        'set "PYTHONNOUSERSITE=1"',
+        "cd /d `"$scriptDir`"",
+        "`"%PYDIR%\python.exe`" `"$tui`" %*",
+        'exit /b %errorlevel%'
+    )
+    $shimText = ($shimLines -join "`r`n") + "`r`n"
+    $shimSame = $false
+    if (Test-Path -LiteralPath $shim -PathType Leaf) {
+        try { $shimSame = ([System.IO.File]::ReadAllText($shim) -ceq $shimText) } catch { }
+    }
+    if ($shimSame) {
+        Write-Host "logic command already up to date: $shim" -ForegroundColor Green
+    } else {
+        [System.IO.File]::WriteAllText($shim, $shimText, [System.Text.Encoding]::ASCII)
+        Write-Host "logic command written: $shim" -ForegroundColor Green
+    }
+    Add-UserPath $binDir
+
+    # ---------------------------------------------------------------
+    Write-Section '5/8 Node.js LTS and npm'
+    Refresh-Path
+    $npm = Get-Command npm.cmd -ErrorAction SilentlyContinue
+    if ($npm) {
+        Write-Host "Node.js / npm already installed: $($npm.Source)" -ForegroundColor Green
+    } else {
         Invoke-WingetInstall -Id 'OpenJS.NodeJS.LTS' -Name 'Node.js LTS'
         Refresh-Path
+        $npm = Get-Command npm.cmd -ErrorAction SilentlyContinue
     }
-    $npm = Get-Command npm.cmd -ErrorAction SilentlyContinue
     if (-not $npm) { throw 'npm is unavailable after installing Node.js. Restart Windows if PATH has not refreshed, then rerun the installer.' }
     & $npm.Source --version
     if ($LASTEXITCODE -ne 0) { throw 'npm version check failed.' }
 
     # ---------------------------------------------------------------
-    Write-Section '3/8 Python dependencies (uv, wheel-only, compiler-free)'
-    Invoke-PipInstall -PythonExe $appPython -PyPrefix $appPyPrefix -ReqFile $requirements
-
-    & $appPython @appPyPrefix -m playwright install chromium
-    if ($LASTEXITCODE -ne 0) { throw 'Playwright Chromium installation failed. Check the internet connection and rerun.' }
-    Write-Host 'Python dependencies and Playwright Chromium installed.' -ForegroundColor Green
-
-    # ---------------------------------------------------------------
-    Write-Section '4/8 9Router'
-    & $npm.Source install --global 9router
-    if ($LASTEXITCODE -ne 0) { throw 'Installing 9Router failed. Review the npm error above.' }
-    $npmPrefix = (& $npm.Source config get prefix | Select-Object -Last 1).Trim()
-    if ($npmPrefix -and (Test-Path $npmPrefix)) { Add-UserPath $npmPrefix }
-    $router = Get-Command 9router.cmd -ErrorAction SilentlyContinue
-    if (-not $router) { $router = Get-Command 9router -ErrorAction SilentlyContinue }
+    Write-Section '6/8 9Router'
+    $npmPrefix = (& $npm.Source config get prefix | Select-Object -Last 1)
+    if ($npmPrefix) { $npmPrefix = "$npmPrefix".Trim() }
+    function Find-9Router {
+        $r = Get-Command 9router.cmd -ErrorAction SilentlyContinue
+        if (-not $r) { $r = Get-Command 9router -ErrorAction SilentlyContinue }
+        return $r
+    }
+    $router    = Find-9Router
+    $routerPkg = $npmPrefix -and (Test-Path -LiteralPath (Join-Path $npmPrefix 'node_modules\9router'))
+    if ($router -or $routerPkg) {
+        Write-Host '9Router is already installed - skipping.' -ForegroundColor Green
+    } else {
+        # Throw-away npm cache so nothing is left behind in %LOCALAPPDATA%\npm-cache.
+        $npmCache = Join-Path $env:TEMP ('logic-npm-cache-' + [System.Guid]::NewGuid().ToString('N'))
+        try {
+            & $npm.Source install --global 9router --no-audit --no-fund --cache "$npmCache"
+            if ($LASTEXITCODE -ne 0) { throw 'Installing 9Router failed. Review the npm error above.' }
+        } finally {
+            Remove-Item -LiteralPath $npmCache -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+    if ($npmPrefix -and (Test-Path -LiteralPath $npmPrefix)) { Add-UserPath $npmPrefix }
+    Refresh-Path
+    $router = Find-9Router
     if (-not $router) {
-        Write-Host '9Router installed, but its command was not found in this session. Open a new terminal after setup.' -ForegroundColor Yellow
+        Write-Host '9Router is installed, but its command was not found in this session. Open a new terminal after setup.' -ForegroundColor Yellow
     } else {
         Write-Host "9Router command found: $($router.Source)" -ForegroundColor Green
     }
 
     # ---------------------------------------------------------------
-    Write-Section '5/8 Everything search'
-    function Get-EverythingExe {
-        @(
-            (Join-Path $env:ProgramFiles 'Everything\Everything.exe'),
-            (Join-Path ${env:ProgramFiles(x86)} 'Everything\Everything.exe')
-        ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
-    }
+    Write-Section '7/8 Everything search'
     $everythingExe = Get-EverythingExe
-    if (-not $everythingExe) {
-        Invoke-WingetInstall -Id 'voidtools.Everything' -Name 'Everything search'
+    if ($everythingExe) {
+        Write-Host "Everything already installed: $everythingExe" -ForegroundColor Green
+    } else {
+        Invoke-WingetInstall -Id 'voidtools.Everything' -Name 'Everything search' -Scope 'user'
         $everythingExe = Get-EverythingExe
     }
     if (-not $everythingExe) {
@@ -598,17 +687,20 @@ try {
     }
 
     # ---------------------------------------------------------------
-    Write-Section '6/8 Install es.exe (Everything command-line tool)'
-    $everythingDir = Split-Path -Parent $everythingExe
-    $esExe = Join-Path $everythingDir 'es.exe'
+    Write-Section '8/8 es.exe (Everything command-line tool)'
+    $esExe         = Join-Path $binDir 'es.exe'
+    $esOnPath      = Get-Command es.exe -ErrorAction SilentlyContinue
 
-    if (Test-Path -LiteralPath $esExe -PathType Leaf) {
+    if ($esOnPath) {
+        $esExe = $esOnPath.Source
+        Write-Host "es.exe already present: $esExe" -ForegroundColor Green
+    } elseif (Test-Path -LiteralPath $esExe -PathType Leaf) {
         Write-Host "es.exe already present: $esExe" -ForegroundColor Green
     } else {
         $esZip = Join-Path $env:TEMP "ES-$ES_VER.x64.zip"
         Remove-Item -LiteralPath $esZip -Force -ErrorAction SilentlyContinue
         if (-not (Invoke-Download -Url $ES_URL -Dest $esZip -Label "es.exe $ES_VER")) {
-            throw "Could not download es.exe from $ES_URL. Check the internet connection, or download ES from https://www.voidtools.com/downloads and put es.exe in $everythingDir, then rerun."
+            throw "Could not download es.exe from $ES_URL. Check the internet connection, or download ES from https://www.voidtools.com/downloads and put es.exe in $binDir, then rerun."
         }
         if (-not (Test-FileSha256 -Path $esZip -ExpectedUpper $ES_SHA)) {
             $actual = (Get-FileHash -LiteralPath $esZip -Algorithm SHA256).Hash
@@ -628,11 +720,13 @@ try {
     }
     if (-not (Test-Path -LiteralPath $esExe -PathType Leaf)) { throw "es.exe is missing after installation: $esExe" }
 
-    # Put the Everything folder (now containing es.exe) on PATH - persistent and this session.
-    Add-UserPath $everythingDir
-    Refresh-Path
-    if (-not (Get-Command es.exe -ErrorAction SilentlyContinue)) {
-        Write-Host 'es.exe is installed but not yet visible in this session. Open a new terminal after setup.' -ForegroundColor Yellow
+    # Put the folder holding es.exe on PATH only if es.exe is not already reachable.
+    if (-not $esOnPath) {
+        Add-UserPath (Split-Path -Parent $esExe)
+        Refresh-Path
+        if (-not (Get-Command es.exe -ErrorAction SilentlyContinue)) {
+            Write-Host 'es.exe is installed but not yet visible in this session. Open a new terminal after setup.' -ForegroundColor Yellow
+        }
     }
 
     # es.exe talks to the running Everything app, so make sure it is running (background/tray).
@@ -643,26 +737,6 @@ try {
     }
 
     # ---------------------------------------------------------------
-    Write-Section '7/8 Install the logic command'
-    $binDir = Join-Path $env:LOCALAPPDATA 'LOGIC\bin'
-    New-Item -ItemType Directory -Path $binDir -Force | Out-Null
-    $shim = Join-Path $binDir 'logic.cmd'
-    $pyHome  = Split-Path -Parent $appPython
-    $uvExe   = Get-UvExe
-    $uvHome  = if ($uvExe) { Split-Path -Parent $uvExe } else { $UV_DIR }
-    $shimLines = @(
-        '@echo off',
-        'setlocal',
-        "set `"PYDIR=$pyHome`"",
-        "set `"PATH=%PYDIR%;%PYDIR%\Scripts;$uvHome;%PATH%`"",
-        'set "PYTHONNOUSERSITE=1"',
-        "cd /d `"$scriptDir`"",
-        "`"%PYDIR%\python.exe`" `"$tui`" %*",
-        'exit /b %errorlevel%'
-    )
-    [System.IO.File]::WriteAllText($shim, (($shimLines -join "`r`n") + "`r`n"), [System.Text.Encoding]::ASCII)
-    Add-UserPath $binDir
-
     Write-Section 'Setup dashboard'
     if (Test-Path -LiteralPath $dashboard) {
         Start-Process -FilePath $dashboard
