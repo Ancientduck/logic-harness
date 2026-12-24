@@ -336,7 +336,8 @@ class MemoryStore:
                 if not t_clean:
                     continue
                 # 1. Exact phrase in prompt
-                if t_clean in q_lower:
+                pattern = rf"(?<![a-z0-9]){re.escape(t_clean)}(?:s|es)?(?![a-z0-9])"
+                if re.search(pattern, q_lower):
                     matched_triggers.add(t_clean)
                     continue
                 # 2. All content tokens of trigger present in query tokens

@@ -1,3 +1,20 @@
+# ===== Lightweight supervisor (runs before heavy imports to avoid double RAM) =====
+if __name__ == "__main__" and "--worker" not in __import__("sys").argv:
+    import os as _os
+    import subprocess as _subprocess
+    import sys as _sys
+    from logic_providers import active_provider as _provider_router
+
+    _provider_router.start_router()
+    _script = _os.path.abspath(__file__)
+    _args = [_sys.executable, _script, "--worker"] + _sys.argv[1:]
+    while True:
+        _rc = _subprocess.call(_args)
+        if _rc != 42:
+            break
+    raise SystemExit(_rc)
+# ===== End lightweight supervisor =====
+
 
 from pathlib import Path
 import os,sys
@@ -133,8 +150,7 @@ stop_voice = logic_voice.stop_voice
 
 API_KEY = os.getenv("API_KEY", "")
 BASE_URL = os.getenv("BASE_URL", "http://localhost:20128/v1")
-
-MODEL = os.getenv("MODEL", "antigravity/gemini-3.7-flash-tiered")
+MODEL = os.getenv("MODEL")
 
 print(f'model in use: {MODEL}')
 
@@ -145,108 +161,11 @@ MODEL_NAME_GROQ = os.getenv("MODEL_NAME_GROQ", "openai/gpt-oss-120b")
 
 
 the_console = Console()
-# ===== Router bootstrap (9router, headless) =====
-import socket
-import win32job, win32api, win32con
+# ===== Router bootstrap =====
+from logic_providers import active_provider as provider_router
 IS_WORKER = '--worker' in sys.argv   # worker process never manages the router
-_router_job = None
-ROUTER_URL  = "http://127.0.0.1:20128/v1"
-ROUTER_HOST = "127.0.0.1"
-ROUTER_PORT = 20128
-ROUTER_CMD  = "9router"
-ROUTER_NAME = "9Router"
-ROUTER_START_TIMEOUT = 45
-LAUNCH_COOLDOWN = 45   # never spawn twice within this window (cross-process)
-
-MARKER = os.path.join(tempfile.gettempdir(), "logic_router_launch.marker")
-
-def _is_router_running():
-    try:
-        with socket.create_connection((ROUTER_HOST, ROUTER_PORT), timeout=0.2):
-            return True
-    except OSError:
-        return False
-    
-def _kill_on_close_job():
-    global _router_job
-    if _router_job is None:
-        j = win32job.CreateJobObject(None, "")
-        info = win32job.QueryInformationJobObject(
-            j, win32job.JobObjectExtendedLimitInformation)
-        info["BasicLimitInformation"]["LimitFlags"] |= \
-            win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        win32job.SetInformationJobObject(
-            j, win32job.JobObjectExtendedLimitInformation, info)
-        _router_job = j
-    return _router_job
-
-def _adopt_running_router():
-    # VBS-started router isn't our child — drag it into the job anyway
-    import win32com.client
-    wmi = win32com.client.GetObject("winmgmts://./root/cimv2")
-    for p in wmi.ExecQuery(
-        "SELECT ProcessId, CommandLine FROM Win32_Process WHERE Name='node.exe'"
-    ):
-        if '9router' in (p.CommandLine or ''):
-            try:
-                h = win32api.OpenProcess(
-                    win32con.PROCESS_SET_QUOTA | win32con.PROCESS_TERMINATE,
-                    False, int(p.ProcessId))
-                win32job.AssignProcessToJobObject(_kill_on_close_job(), h)
-            except Exception:
-                pass
-
-def _launch_router_hidden():
-    with open(MARKER, "w") as f:
-        f.write(str(time.time()))
-    print(f"[{ROUTER_NAME}] Launching hidden...")
-    proc = subprocess.Popen(
-        ["cmd", "/c", ROUTER_CMD, "--skip-update", "--no-browser"],
-        creationflags=subprocess.CREATE_NO_WINDOW,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    # from now on, this process AND any children it spawns die with LOGIC
-    win32job.AssignProcessToJobObject(_kill_on_close_job(), int(proc._handle))
-
-def _wait_for_router():
-    deadline = time.monotonic() + ROUTER_START_TIMEOUT
-    while time.monotonic() < deadline:
-        if _is_router_running():
-            return True
-        time.sleep(0.25)
-    return False
-
-def stop_router():
-    ps_cmd = (
-        "Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | "
-        "Where-Object { $_.CommandLine -match '9router' } | "
-        "ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"
-    )
-    subprocess.run(["powershell", "-NoProfile", "-Command", ps_cmd],
-                   capture_output=True)
-
-    # fallback: catch a survivor whose cmdline doesn't mention 9router
-    out = subprocess.run(["netstat", "-ano", "-p", "TCP"],
-                         capture_output=True, text=True).stdout
-    pids = {l.split()[-1] for l in out.splitlines()
-            if f":{ROUTER_PORT}" in l and "LISTENING" in l}
-    for pid in pids:
-        subprocess.run(["taskkill", "/F", "/PID", pid], capture_output=True)
-
-    print(f"[{ROUTER_NAME}] Stopped.")
-        
 if not IS_WORKER:
-    if not _is_router_running():
-        _launch_router_hidden()
-        if not _wait_for_router():
-            raise RuntimeError(f"{ROUTER_NAME} failed to start")
-    else:
-        print(f"[{ROUTER_NAME}] Already active.")
-        _adopt_running_router()
-    # NO atexit, NO watchdog — the job handle IS the lifecycle now
-
+    provider_router.start_router()
 # ===== End router bootstrap =====
 
 client = OpenAI(
@@ -387,6 +306,8 @@ class Base_AI():
         self.script_results = None
         self.active_bg_tasks = {}
         self.activity_report = "[ACTIVITY] No activity data yet"
+        self._last_activity_sent = None
+        self._memory_check_sent = False
         self.monitor_thread = threading.Thread(
             target=self.activity_monitor_worker,
             daemon=True
@@ -415,7 +336,7 @@ class Base_AI():
                     {"role": "user", "content": "[session context]"},
                     {"role": "assistant", "content": f"Summary of prior conversation:\n{summary}"}
                 ],
-                temperature=1.0,
+                temperature=0.3,
                 top_p=0.9
             )
     
@@ -424,6 +345,7 @@ class Base_AI():
         history = self.chat.get_history()
         groq_ses.call_groq(history)
         self.turn_count = 0
+        self._memory_check_sent = False
         self.summary_history = []
 
 
@@ -513,8 +435,10 @@ class Base_AI():
         if relevant_memory:
             final_prompt = f'relevant_memory:[{relevant_memory}]'
 
-        if activity_report:
+        is_script_result = is_text_prompt and prompt.startswith("SCRIPT_RESULT:")
+        if activity_report and not is_script_result and self.activity_report != self._last_activity_sent:
             final_prompt += f'\n{activity_report}'
+            self._last_activity_sent = self.activity_report
 
         if not prompt.startswith("SCRIPT_RESULT:") and not prompt.startswith("relevant_memory:"):
             possible_tool = guess_tool(f'{prompt}')
@@ -522,8 +446,8 @@ class Base_AI():
         if possible_tool:
             final_prompt += f'\ntool_reminder:[{possible_tool}]'
 
-        if self.turn_count >= 10:
-
+        send_memory_check = self.turn_count >= 10 and not self._memory_check_sent and not is_script_result
+        if send_memory_check:
             memory_reminder = (
                 "SYSTEM: [Memory check] Review the conversation so far. Is there anything durable worth saving (user facts, preferences, corrections, project conventions)? "
                 "If yes, call memory_manager with 'save'. "
@@ -556,6 +480,8 @@ class Base_AI():
                 else:
                     response = self.chat.send_message_stream(final_prompt)
 
+                if send_memory_check:
+                    self._memory_check_sent = True
                 self.turn_count = getattr(self, 'turn_count', 0) + 1
 
                 if self.turn_count >= 15:
@@ -1650,7 +1576,7 @@ def terminal_code(code):
                         model=model_name,
                         system_instruction=build_system_prompt(),
                         history=new_history,
-                        temperature=1.0,
+                        temperature=0.3,
                         top_p=0.9,
                     
                     )
@@ -1745,14 +1671,6 @@ def _worker_main():
     run_logic()
 
 
-def _supervisor_main():
-    script = os.path.abspath(__file__)
-    args = [sys.executable, script, '--worker'] + sys.argv[1:]
-    while True:
-        rc = subprocess.call(args)
-        if rc != 42:
-            break
-
 from logic_heartbeat import heart_beat_loop
 from logic_modules.personal_news import get_news
         
@@ -1763,6 +1681,78 @@ discard_next_script_result = False
 _bg_services_started = False
 
 
+def check_update_notice():
+    """Check updater/check_update.py once per new remote commit (non-nagging)."""
+    updater_dir = Path(__file__).resolve().parent / "updater"
+    check_script = updater_dir / "check_update.py"
+    state_file = updater_dir / ".state.json"
+    if not check_script.is_file():
+        return ""
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(check_script), "--json", "--limit", "1", "--timeout", "5"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=8,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return ""
+        data = json.loads(proc.stdout)
+        if data.get("error") or not data.get("update_available"):
+            return ""
+        remote_sha = data.get("remote_sha") or ""
+        if not remote_sha:
+            return ""
+
+        state = {}
+        if state_file.is_file():
+            try:
+                loaded = json.loads(state_file.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    state = loaded
+            except Exception:
+                state = {}
+
+        if state.get("last_notified_sha") == remote_sha:
+            return ""
+
+        # Record so user is only notified once per new remote commit
+        state["last_notified_sha"] = remote_sha
+        state_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp = state_file.with_suffix(".tmp")
+        tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
+        tmp.replace(state_file)
+
+        local_short = (data.get("local_sha") or "unknown")[:12]
+        remote_short = remote_sha[:12]
+        behind = data.get("commits_behind")
+        if behind is not None:
+            behind_note = f"{behind} commit{'s' if behind != 1 else ''} behind"
+        elif data.get("local_sha"):
+            behind_note = "20+ commits behind"
+        else:
+            behind_note = "local version unknown"
+
+        changes = data.get("changes") or []
+        summary = ""
+        if changes:
+            c = changes[0]
+            day = (c.get("date") or "unknown")[:10]
+            msg = ((c.get("message") or "").splitlines() or ["(no message)"])[0]
+            summary = f" | Latest: [{day}] {c.get('sha', '')[:7]}: {msg}"
+
+        return (
+            f"Update available: {local_short} -> {remote_short} ({behind_note})"
+            f"{summary}. Mention this briefly once (via updater\\updater.bat) without nagging. "
+            f"after the update tell the user to relaunch logic or use the command /reload "
+            f"Note: Current the Agent can run this tool self_reload to reload itself"
+        )
+    except Exception:
+        return ""
+
+get_updates = True
 def get_startup_prompt():
     missed_reminders = logic_ai.start_logic_reminders()
     if restored:
@@ -1776,6 +1766,10 @@ def get_startup_prompt():
             f"Schedule: {get_local_day_schedule()} | "
             f"last 24h news: {get_news()}"
         )
+        if get_updates:
+            update_notice = check_update_notice()
+            if update_notice:
+                prompt += f"\n{update_notice}"
     if missed_reminders:
         prompt += f"\n\n{missed_reminders}"
     return prompt
@@ -1913,8 +1907,5 @@ def run_logic():
         print()
     
 if __name__ == "__main__":
-    if '--worker' in sys.argv:
-        _worker_main()
-    else:
-        _supervisor_main()
+    _worker_main()
 

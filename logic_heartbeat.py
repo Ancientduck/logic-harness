@@ -49,13 +49,76 @@ class LASTINPUTINFO(ctypes.Structure):
     ]
 
 
+AUDIO_CONFIRM_SECONDS = 2.0
+AUDIO_PEAK_THRESHOLD = 0.0001
+AUDIO_IGNORE_PROCS = {"piper.exe", "python.exe", "pythonw.exe"}
+ES_DISPLAY_REQUIRED = 0x00000002
+SYSTEM_EXECUTION_STATE = 16
+
+
 def get_idle_duration_seconds() -> float:
     lii = LASTINPUTINFO()
     lii.cbSize = ctypes.sizeof(LASTINPUTINFO)
     if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(lii)):
         return 0.0
-    millis = ctypes.windll.kernel32.GetTickCount() - lii.dwTime
+    millis = (ctypes.windll.kernel32.GetTickCount() - lii.dwTime) & 0xFFFFFFFF
     return max(0.0, millis / 1000.0)
+
+
+def is_display_keep_awake() -> bool:
+    """True if an app holds ES_DISPLAY_REQUIRED (video players/browsers) or D3D fullscreen."""
+    try:
+        state = ctypes.c_ulong(0)
+        res = ctypes.windll.powrprof.CallNtPowerInformation(
+            SYSTEM_EXECUTION_STATE, None, 0, ctypes.byref(state), ctypes.sizeof(state)
+        )
+        if res == 0 and (state.value & ES_DISPLAY_REQUIRED):
+            return True
+    except Exception:
+        pass
+    try:
+        qstate = ctypes.c_int(0)
+        res = ctypes.windll.shell32.SHQueryUserNotificationState(ctypes.byref(qstate))
+        # 3 = QUNS_RUNNING_D3D_FULL_SCREEN, 4 = QUNS_PRESENTATION_MODE
+        if res == 0 and qstate.value in (3, 4):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def is_audio_playing() -> bool:
+    """True if a non-ignored app process has an active audio session outputting sound."""
+    try:
+        from pycaw.pycaw import AudioUtilities, IAudioMeterInformation
+    except Exception:
+        return False
+
+    my_pid = os.getpid()
+    try:
+        sessions = AudioUtilities.GetAllSessions()
+        for session in sessions:
+            if session.State != 1:  # AudioSessionStateActive
+                continue
+            proc = session.Process
+            if proc is None:
+                continue  # ignore System Sounds
+            if proc.pid == my_pid:
+                continue
+            try:
+                if proc.name().lower() in AUDIO_IGNORE_PROCS:
+                    continue
+            except Exception:
+                continue
+            try:
+                meter = session._ctl.QueryInterface(IAudioMeterInformation)
+                if meter.GetPeakValue() > AUDIO_PEAK_THRESHOLD:
+                    return True
+            except Exception:
+                continue
+    except Exception:
+        return False
+    return False
 
 
 
@@ -81,49 +144,114 @@ class Heart:
         self.chat_monitor_turned_on_From_here = False
 
 
-    def chat_monitor_bot(self):
+    def chat_monitor_bot(self, stop_event=None):
         global chat_bot
-        chat_bot = MessengerBot()
-        chat_bot.start(USER_INBOX_NAME)
-        self.chat_monitor_turned_on_From_here = True
-        bot = chat_bot
+        bot = None
 
         try:
-            while chat_bot is not None:
+            bot = MessengerBot()
+            chat_bot = bot
+            bot.start(USER_INBOX_NAME)
+            self.chat_monitor_turned_on_From_here = True
+
+            while (not stop_event.is_set()) if stop_event is not None else (chat_bot is bot):
                 msg = bot.get_injection()
                 if msg:
                     yield msg
-                time.sleep(5)
+                if stop_event is not None:
+                    if stop_event.wait(5):
+                        break
+                else:
+                    time.sleep(5)
         finally:
-            try:
-                bot.stop()
-                if self.chat_monitor_turned_on_From_here:
+            if bot is not None:
+                try:
+                    bot.stop()
+                except Exception:
+                    pass
+            if self.chat_monitor_turned_on_From_here:
+                try:
                     kill_brave_from_here()
-                    self.chat_monitor_turned_on_From_here = False
-                
-            except Exception:
-                pass
+                except Exception:
+                    pass
+                self.chat_monitor_turned_on_From_here = False
+            if chat_bot is bot:
+                chat_bot = None
 
     def _afk_loop(self):
-        while True:
-            time.sleep(1.0)
-            idle = get_idle_duration_seconds()
+        com_initialized = False
+        try:
+            import comtypes
+            comtypes.CoInitialize()
+            com_initialized = True
+        except Exception:
+            pass
 
-            with self._lock:
-                if not self.is_afk:
-                    if idle >= self.afk_threshold:
-                        self.is_afk = True
-                        self.afk_start_time = datetime.now() - timedelta(seconds=idle)
+        next_media_check_ts = 0.0
+        last_media_active_ts = None
+        pending_audio_confirm = False
+
+        try:
+            while True:
+                time.sleep(1.0)
+                input_idle = get_idle_duration_seconds()
+                now_mono = time.monotonic()
+
+                with self._lock:
+                    currently_afk = self.is_afk
+
+                if not currently_afk:
+                    if input_idle < self.afk_threshold:
+                        # Active input: skip media checks entirely and reset hold state
+                        next_media_check_ts = 0.0
+                        last_media_active_ts = None
+                        pending_audio_confirm = False
+                    elif now_mono >= next_media_check_ts:
+                        # Only probe media once the idle timer actually hits the threshold
+                        if is_display_keep_awake():
+                            pending_audio_confirm = False
+                            last_media_active_ts = now_mono
+                            next_media_check_ts = now_mono + self.afk_threshold
+                        elif is_audio_playing():
+                            if pending_audio_confirm:
+                                pending_audio_confirm = False
+                                last_media_active_ts = now_mono
+                                next_media_check_ts = now_mono + self.afk_threshold
+                            else:
+                                # Re-check once shortly after to ignore brief notification dings
+                                pending_audio_confirm = True
+                                next_media_check_ts = now_mono + AUDIO_CONFIRM_SECONDS
+                        else:
+                            pending_audio_confirm = False
+                            if last_media_active_ts is not None:
+                                idle_for = max(0.0, now_mono - last_media_active_ts)
+                            else:
+                                idle_for = input_idle
+                            with self._lock:
+                                if not self.is_afk:
+                                    self.is_afk = True
+                                    self.afk_start_time = datetime.now() - timedelta(seconds=idle_for)
+                            next_media_check_ts = 0.0
+                            last_media_active_ts = None
                 else:
-                    if idle < 3.0:
-                        away = datetime.now() - (self.afk_start_time or datetime.now())
-                        secs = int(away.total_seconds())
-                        mins = max(1, secs // 60)
-                        self._pending_presence_alert = (
-                            f"User is back, system was idle for ~{secs} second(s) (~{mins} min)."
-                        )
-                        self.is_afk = False
-                        self.afk_start_time = None
+                    # Only real user input wakes from AFK so random alerts/autoplay don't trigger it
+                    if input_idle < 3.0:
+                        with self._lock:
+                            away = datetime.now() - (self.afk_start_time or datetime.now())
+                            secs = int(away.total_seconds())
+                            mins = max(1, secs // 60)
+                            self._pending_presence_alert = (
+                                f"User is back, system was idle for ~{secs} second(s) (~{mins} min)."
+                            )
+                            self.is_afk = False
+                            self.afk_start_time = None
+        finally:
+            if com_initialized:
+                try:
+                    import comtypes
+                    comtypes.CoUninitialize()
+                except Exception:
+                    pass
 
     def pop_presence_alert(self):
         with self._lock:
@@ -243,10 +371,10 @@ class Heart:
         try:
             out = self._run_script("read_messenger_unread_messages.py", timeout=30)
             if self._is_error(out) or "error" in out.lower() or "not found" in out.lower():
-                return f"{out}\n(Note: If Messenger is not configured or signed in, ask LOGIC to set ENABLE_MESSENGER_CHECK = True in logic_heartbeat.py)"
+                return f"{out}\n(Note: If Messenger is not configured or signed in, ask LOGIC to set ENABLE_MESSENGER_CHECK = False in logic_heartbeat.py)"
             return out
         except Exception as e:
-            return f"Messenger check failed: {e}. Ask LOGIC to set ENABLE_MESSENGER_CHECK = True in logic_heartbeat.py if unconfigured."
+            return f"Messenger check failed: {e}. Ask LOGIC to set ENABLE_MESSENGER_CHECK = False in logic_heartbeat.py if unconfigured."
 
     def check_phone(self) -> str:
         if not ENABLE_PHONE_CHECK:
@@ -308,14 +436,15 @@ log_path = os.path.dirname(os.path.abspath(__file__)) +r"\logs"
 PULSE_LOG = os.path.join(log_path, "logic_heartbeat.log")
 LOG_MAX_BYTES = 512_000
 
-def log_pulse(report: dict):
+def log_pulse(report: dict, label: str = ""):
     """Append every pulse to a rolling audit log so silent failures stay visible."""
     try:
         stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        tag = f"[{label}] " if label else ""
         if not report:
-            entry = "[%s] quiet\n" % stamp
+            entry = "[%s] %squiet\n" % (stamp, tag)
         else:
-            lines = ["[%s] ALERT" % stamp]
+            lines = ["[%s] %sALERT" % (stamp, tag)]
             for section, content in report.items():
                 for ln in str(content).splitlines():
                     lines.append("    <%s> %s" % (section, ln))
@@ -369,7 +498,7 @@ def run_job(heart, label, checks):
         report = heart.beat(checks)
     except Exception as e:
         report = {"Diagnostics": "[%s] beat() failed: %s" % (label, e)}
-    log_pulse(report)
+    log_pulse(report, label)
 
     if report:
         print("=== %s Alert (%s) ===" % (label, datetime.now().strftime("%I:%M %p | %B %d, %Y")))
@@ -413,28 +542,54 @@ def heart_beat_loop(user_input_queue):
         PRESENCE_POLL_SECONDS = 5
         heart = Heart(afk_threshold_seconds=AFK_THRESHOLD_SECONDS)
     
+        monitor_lock = threading.Lock()
+        monitor_state = {"thread": None, "stop": None, "cooldown_until": 0.0}
+
         def check_afk_monitor():
-            global chat_bot
-
-            #print(f"user_afk {heart.is_afk}")
             if heart.is_afk:
-                if chat_bot is None:
+                with monitor_lock:
+                    t = monitor_state["thread"]
+                    if (t is not None and t.is_alive()) or time.monotonic() < monitor_state["cooldown_until"]:
+                        return
+                    stop_event = threading.Event()
+                    monitor_state["stop"] = stop_event
+                    gen = heart.chat_monitor_bot(stop_event)
 
-                    gen = heart.chat_monitor_bot()
-                    
                     def worker():
-                        while True:
+                        try:
+                            while not stop_event.is_set():
+                                try:
+                                    msg = next(gen)
+                                except StopIteration:
+                                    break
+                                if msg:
+                                    print(f"\nsend:\n{msg}")
+                                    user_input_queue.put(
+                                        f"SYSTEM: User is AFK,Reply to the inbox {USER_INBOX_NAME} using send_message_to_messenger tool, Context: {msg}"
+                                    )
+                        except Exception as e:
+                            sys.stderr.write(f"[TUI] AFK chat monitor error: {e}\n")
+                            with monitor_lock:
+                                monitor_state["cooldown_until"] = time.monotonic() + 30.0
+                        finally:
                             try:
-                                msg = next(gen)
-                            except StopIteration:
-                                break
-                            if msg:
-                                print(f"\nsend:\n{msg}")
-                                user_input_queue.put(f"SYSTEM: User is AFK,Reply to the inbox {USER_INBOX_NAME} using send_message_to_messenger tool, Context: {msg}")
-                    threading.Thread(target=worker,daemon=True).start()
+                                gen.close()
+                            except Exception:
+                                pass
+                            with monitor_lock:
+                                if monitor_state["stop"] is stop_event:
+                                    monitor_state["stop"] = None
+
+                    worker_thread = threading.Thread(
+                        target=worker, daemon=True, name="logic-afk-chat-monitor"
+                    )
+                    monitor_state["thread"] = worker_thread
+                    worker_thread.start()
             else:
-                if chat_bot:
-                    chat_bot = None
+                with monitor_lock:
+                    monitor_state["cooldown_until"] = 0.0
+                    if monitor_state["stop"] is not None:
+                        monitor_state["stop"].set()
 
 
         def _forward_presence_alerts() -> None:
@@ -467,7 +622,7 @@ def heart_beat_loop(user_input_queue):
                 report = heart.beat(checks)
             except Exception as e:
                 report = {"Diagnostics": f"[{label}] beat() failed: {e}"}
-            log_pulse(report)
+            log_pulse(report, label)
             if report:
                 formatted = "\n\n".join(
                     f"[{sec}]\n{text}" for sec, text in report.items()

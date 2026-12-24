@@ -145,7 +145,7 @@ Logic: Send a message to John saying hello and report.txt.
 
 
 API_KEY = os.getenv("API_KEY", "")
-BASE_URL = "http://localhost:20128/v1"
+BASE_URL = os.getenv("BASE_URL", "http://localhost:20128/v1")
 
 sys_prompt_vinci = get_prompt('Vinci')
 sys_prompt_sage = get_prompt("Sage")

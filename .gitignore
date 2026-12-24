@@ -65,3 +65,9 @@ to_do/
 
 python/
 uv/
+Logic_Net_Browser_Profile/
+
+# Logic Providers (track only __init__.py and default logic_9router)
+logic_providers/*
+!logic_providers/__init__.py
+!logic_providers/logic_9router/

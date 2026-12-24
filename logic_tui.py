@@ -1,3 +1,20 @@
+# ===== Lightweight supervisor (runs before heavy imports to avoid double RAM) =====
+if __name__ == "__main__" and "--worker" not in __import__("sys").argv:
+    import os as _os
+    import subprocess as _subprocess
+    import sys as _sys
+    from logic_providers import active_provider as _provider_router
+
+    _provider_router.start_router()
+    _script = _os.path.abspath(__file__)
+    _args = [_sys.executable, _script, "--worker"] + _sys.argv[1:]
+    while True:
+        _rc = _subprocess.call(_args)
+        if _rc != 42:
+            break
+    raise SystemExit(_rc)
+# ===== End lightweight supervisor =====
+
 
 import contextlib
 import inspect
@@ -4197,16 +4214,5 @@ class LogicTUI(App):
 def _worker_main():
     LogicTUI().run()
 
-def _supervisor_main():
-    script = os.path.abspath(__file__)
-    args = [sys.executable, script, '--worker'] + sys.argv[1:]
-    while True:
-        rc = subprocess.call(args)
-        if rc != 42:
-            break
-
 if __name__ == "__main__":
-    if '--worker' in sys.argv:
-        _worker_main()
-    else:
-        _supervisor_main()
+    _worker_main()

@@ -33,3 +33,4 @@ ddgs
 pymupdf
 lxml
 httpx
+zendriver

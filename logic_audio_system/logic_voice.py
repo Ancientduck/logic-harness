@@ -80,6 +80,38 @@ def generate_audio(text):
     return np.array([], dtype=np.float32)
 
 
+
+def sanitize_for_tts(text):
+    if not text:
+        return ""
+    # Strip markdown formatting characters
+    text = re.sub(r'[*_`#~]+', '', text)
+    # URLs: keep only the domain name (strip scheme, www., and path/query)
+    def _clean_url(match):
+        url = match.group(0)
+        m = re.match(r'(?:https?://)?(?:www\.)?([^/\s:?#]+)', url, re.IGNORECASE)
+        return m.group(1) if m else ""
+    text = re.sub(r'https?://\S+|www\.\S+', _clean_url, text, flags=re.IGNORECASE)
+    # Windows & Unix file paths: keep only the last folder or filename
+    def _clean_path(match):
+        p = match.group(0).rstrip('\\/.,;:')
+        parts = [seg for seg in re.split(r'[\\/]+', p) if seg]
+        if not parts:
+            return ""
+        tail = parts[-1]
+        return tail.replace('_', ' ')
+    text = re.sub(r"""[A-Za-z]:\\[^\s"'<>|]*""", _clean_path, text)
+    text = re.sub(r'(?<![A-Za-z0-9:])/(?:[A-Za-z0-9._-]+/)+[A-Za-z0-9._-]+', _clean_path, text)
+    # Keep only ASCII printable characters + newlines (drops Bangla, emojis, weird Unicode)
+    text = re.sub(r'[^\x20-\x7E\n]', ' ', text)
+    # Clean up underscores in remaining identifiers/filenames
+    text = text.replace('_', ' ')
+    # Collapse extra spaces and blank lines
+    text = re.sub(r'[ \t]+', ' ', text)
+    text = re.sub(r'\s+([.,!?;:])', r'\1', text)
+    text = re.sub(r'\n{3,}', '\n\n', text)
+    return text.strip()
+
 def split_sentences(text):
     return [
         s.strip()
@@ -269,7 +301,10 @@ def speak_async(text):
 
     interrupted = False
 
-    chunks = split_tts_chunks(text)
+    clean_text = sanitize_for_tts(text)
+    if not clean_text:
+        return
+    chunks = split_tts_chunks(clean_text)
 
     for chunk in chunks:
         speak_queue.put(chunk)
@@ -284,10 +319,13 @@ def speak_stream(text):
 
     interrupted = False
 
-    chunks = split_tts_chunks(text)
+    clean_text = sanitize_for_tts(text)
+    if not clean_text:
+        return
+    chunks = split_tts_chunks(clean_text)
 
     if not chunks:
-        chunks = [text.strip()]
+        chunks = [clean_text]
 
     num_chunks = len(chunks)
 
