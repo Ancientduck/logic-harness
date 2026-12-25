@@ -188,9 +188,9 @@ class OpenAIChatSession:
         self.temperature = temperature
         self.top_p = top_p
         self.extra_body = extra_body
-    def get_history(self):
+    def get_history(self, messages=None):
         history_text = ""
-        for msg in self.history:
+        for msg in (self.history if messages is None else messages):
             role = msg.get("role")
             content = msg.get("content")
             if isinstance(content, list):
@@ -251,7 +251,7 @@ class OpenAIChatSession:
         self.history.append({"role": "assistant", "content": full_reply})
 
 
-    def clean_history(self):
+    def clean_history(self, return_only=False):
         cleaned = []
         for msg in self.history:
             role = msg.get('role')
@@ -267,10 +267,12 @@ class OpenAIChatSession:
                 continue
             cleaned.append(msg)
 
+        if return_only:
+            return cleaned
         self.history = cleaned
 
 
-def _get_hwnds_for_pid(pid):
+def get_hwnds_for_pid(pid):
     hwnds = []
     def callback(hwnd, _):
         try:
@@ -306,8 +308,9 @@ class Base_AI():
         self.script_results = None
         self.active_bg_tasks = {}
         self.activity_report = "[ACTIVITY] No activity data yet"
-        self._last_activity_sent = None
-        self._memory_check_sent = False
+        self.last_activity_sent = None
+        self.memory_check_sent = False
+        self.compact_check_sent = False
         self.monitor_thread = threading.Thread(
             target=self.activity_monitor_worker,
             daemon=True
@@ -339,13 +342,16 @@ class Base_AI():
                 temperature=0.3,
                 top_p=0.9
             )
+            self.turn_count = 0
+            self.memory_check_sent = False
+            self.compact_check_sent = False
     
     def session_saver(self):
-        self.clean_history()
-        history = self.chat.get_history()
+        cleaned = self.chat.clean_history(return_only=True)
+        history = self.chat.get_history(cleaned)
         groq_ses.call_groq(history)
         self.turn_count = 0
-        self._memory_check_sent = False
+        self.memory_check_sent = False
         self.summary_history = []
 
 
@@ -436,9 +442,9 @@ class Base_AI():
             final_prompt = f'relevant_memory:[{relevant_memory}]'
 
         is_script_result = is_text_prompt and prompt.startswith("SCRIPT_RESULT:")
-        if activity_report and not is_script_result and self.activity_report != self._last_activity_sent:
+        if activity_report and not is_script_result and self.activity_report != self.last_activity_sent:
             final_prompt += f'\n{activity_report}'
-            self._last_activity_sent = self.activity_report
+            self.last_activity_sent = self.activity_report
 
         if not prompt.startswith("SCRIPT_RESULT:") and not prompt.startswith("relevant_memory:"):
             possible_tool = guess_tool(f'{prompt}')
@@ -446,14 +452,24 @@ class Base_AI():
         if possible_tool:
             final_prompt += f'\ntool_reminder:[{possible_tool}]'
 
-        send_memory_check = self.turn_count >= 10 and not self._memory_check_sent and not is_script_result
-        if send_memory_check:
-            memory_reminder = (
-                "SYSTEM: [Memory check] Review the conversation so far. Is there anything durable worth saving (user facts, preferences, corrections, project conventions)? "
-                "If yes, call memory_manager with 'save'. "
-                "If nothing, ignore this msg"
+        # send_memory_check = self.turn_count >= 10 and not self.memory_check_sent and not is_script_result
+        # if send_memory_check:
+        #     memory_reminder = (
+        #         "SYSTEM: [Memory check] Review the conversation so far. Is there anything durable worth saving (user facts, preferences, corrections, project conventions)? "
+        #         "If yes, call memory_manager with 'save'. "
+        #         "If nothing, ignore this msg"
+        #     )
+        #     final_prompt += f'\n{memory_reminder}'
+
+        history_tokens = len(self.chat.get_history()) // 4
+        send_compact_check = history_tokens >= 15000 and not self.compact_check_sent and not is_script_result
+        if send_compact_check:
+            compact_reminder = (
+                f"SYSTEM: [Context & Memory check] Chat history is ~{history_tokens} tokens. "
+                "If anything durable is worth saving (user facts, preferences, corrections, project conventions), call memory_manager with 'save' before compacting. "
+                "Otherwise call compact_session with a concise summary of key context, decisions, paths, and open tasks to clear old chat history."
             )
-            final_prompt += f'\n{memory_reminder}'
+            final_prompt += f'\n{compact_reminder}'
 
         final_prompt += f'\n{prompt}'
 
@@ -480,8 +496,10 @@ class Base_AI():
                 else:
                     response = self.chat.send_message_stream(final_prompt)
 
-                if send_memory_check:
-                    self._memory_check_sent = True
+                # if send_memory_check:
+                #     self.memory_check_sent = True
+                if send_compact_check:
+                    self.compact_check_sent = True
                 self.turn_count = getattr(self, 'turn_count', 0) + 1
 
                 if self.turn_count >= 15:
@@ -603,7 +621,8 @@ class Base_AI():
             "read_skill": self.read_skill,
             "read_credential": self.read_credential,
             "self_reload": self.self_reload,
-            "say_nothing": self.say_nothing
+            "say_nothing": self.say_nothing,
+            "compact_session": self.compact_session
         }
 
         if not is_code:
@@ -647,7 +666,25 @@ class Base_AI():
 
     def say_nothing(self,args=None):
         yield "logic remained silent"
-    
+
+    def compact_session(self, args=None):
+        if isinstance(args, list):
+            summary = "\n".join(str(a) for a in args).strip()
+        else:
+            summary = str(args or "").strip()
+        if not summary:
+            print("[compact_session] skipped: empty summary")
+            return
+        reset_sent()
+        self.chat.history = [
+            {"role": "user", "content": "[session context]"},
+            {"role": "assistant", "content": f"Summary of prior conversation:\n{summary}"}
+        ]
+        self.turn_count = 0
+        self.memory_check_sent = False
+        self.compact_check_sent = False
+        print("[compact_session] session compacted")
+        user_input_queue.put("SESSION COMPACTED")
     def dispatch(self, args):
         import logic_hall
         pairs = args if isinstance(args, list) else [args]
@@ -698,10 +735,11 @@ class Base_AI():
                         payload["triggers"] = list(a[1])
                     result = memory_tool("memory_save", payload)
 
-                elif name == "find":
-                    raw = memory_tool("memory_retrieve", {"prompt": a[0]})
+                elif name == "find" and len(a) >= 1:
+                    raw = memory_tool("memory_retrieve", {"prompt": a[0], "include_sent": True, "mark_sent": False})
                     mems = raw.get("memories", [])
-                    result = "\n".join(f"[id={m['id']}] {m['text']}" for m in mems) or "none"
+                    lines = [f"[id={m['id']}] (score={m['score']:.2f}) {m['text']}" for m in mems]
+                    result = {"ok": True, "matches": "\n".join(lines) or "none"}
 
                 elif name == "update" and len(a) >= 2:
                     target, text = a[0], a[1]
@@ -736,7 +774,7 @@ class Base_AI():
         user_input_queue.put(
             f"SCRIPT_RESULT: {json.dumps(result, ensure_ascii=False, default=str)}"
         )
-        
+
     def chat_monitor(self,args):
         target_inbox = args[0]
         start_monitor(target_inbox)
@@ -868,7 +906,7 @@ class Base_AI():
 
                 time.sleep(0.4)
 
-                hwnds = _get_hwnds_for_pid(proc.pid)
+                hwnds = get_hwnds_for_pid(proc.pid)
                 self.active_bg_tasks[tid]["hwnds"] = hwnds
 
                 for h in hwnds:
@@ -934,7 +972,7 @@ class Base_AI():
 
         for tid, info in list(self.active_bg_tasks.items()):
             proc = info["proc"]
-            hwnds = _get_hwnds_for_pid(proc.pid)
+            hwnds = get_hwnds_for_pid(proc.pid)
             info["hwnds"] = hwnds
 
             any_visible = any(win32gui.IsWindowVisible(h) for h in hwnds)
@@ -1290,7 +1328,7 @@ class groq_ai():
             
             if 'run_script|' in ai_reply:
                 summary_text = ai_reply.split('run_script|', 1)[1].strip()
-                self.save_session(f"summary_text\n{self.get_time()}")
+                self.save_session(f"{summary_text}\n{self.get_time()}")
                 print('Summary saved to file.')
                 return None
 
@@ -1678,7 +1716,7 @@ from logic_modules.personal_news import get_news
     
 
 discard_next_script_result = False
-_bg_services_started = False
+bg_services_started = False
 
 
 def check_update_notice():
@@ -1745,6 +1783,7 @@ def check_update_notice():
 
         return (
             f"Update available: {local_short} -> {remote_short} ({behind_note})"
+            f"ask for permission before updating "
             f"{summary}. Mention this briefly once (via updater\\updater.bat) without nagging. "
             f"after the update tell the user to relaunch logic or use the command /reload "
             f"Note: Current the Agent can run this tool self_reload to reload itself"
@@ -1802,10 +1841,10 @@ def discard_pending_script_results():
 
 
 def start_background_services():
-    global _bg_services_started
-    if _bg_services_started:
+    global bg_services_started
+    if bg_services_started:
         return
-    _bg_services_started = True
+    bg_services_started = True
     threading.Thread(target=heart_beat_loop, args=(user_input_queue,), daemon=True).start()
 
 

@@ -73,8 +73,77 @@ def get_location() -> str:
         return "Rajshahi (UTC+6)"
 
 
+def get_browser_automation_line() -> str:
+    import winreg
+    browser_exe = None
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice",
+        ) as k:
+            prog_id, _ = winreg.QueryValueEx(k, "ProgId")
+        for root, prefix in (
+            (winreg.HKEY_CLASSES_ROOT, ""),
+            (winreg.HKEY_CURRENT_USER, "Software\\Classes\\"),
+        ):
+            try:
+                with winreg.OpenKey(root, f"{prefix}{prog_id}\\shell\\open\\command") as k:
+                    cmd, _ = winreg.QueryValueEx(k, "")
+                    m = re.search(r'"([^"]+\.exe)"|(\S+\.exe)', cmd, re.IGNORECASE)
+                    if m:
+                        cand = (m.group(1) or m.group(2)).strip()
+                        if os.path.isfile(cand):
+                            browser_exe = cand
+                            break
+            except OSError:
+                continue
+    except OSError:
+        pass
+
+    if not browser_exe:
+        fallback = os.path.expandvars(r"%LOCALAPPDATA%\Logic\LogicBrowserProfile")
+        return (
+            f"Default browser unknown. LogicBrowserProfile is missing at {fallback}; "
+            f"locate an installed browser and create a profile at this path."
+        )
+
+    exe_name = os.path.basename(browser_exe).lower()
+    stem = Path(browser_exe).stem
+    base_map = {
+        "brave.exe": os.path.expandvars(r"%LOCALAPPDATA%\BraveSoftware\Brave-Browser"),
+        "chrome.exe": os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome"),
+        "msedge.exe": os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\Edge"),
+        "vivaldi.exe": os.path.expandvars(r"%LOCALAPPDATA%\Vivaldi"),
+        "opera.exe": os.path.expandvars(r"%APPDATA%\Opera Software\Opera Stable"),
+        "firefox.exe": os.path.expandvars(r"%APPDATA%\Mozilla\Firefox"),
+    }
+    user_data_root = base_map.get(exe_name, os.path.expandvars(rf"%LOCALAPPDATA%\{stem}"))
+    profile_dir = os.path.join(user_data_root, "LogicBrowserProfile")
+    exists = os.path.isdir(profile_dir)
+
+    if not exists:
+        return (
+            f"Default browser: {exe_name} ({browser_exe}). LogicBrowserProfile is MISSING at {profile_dir} — "
+            f"create your own profile at this path and write automation for {exe_name}."
+        )
+
+    if exe_name == "firefox.exe":
+        return (
+            f"Default browser: {exe_name} ({browser_exe}) → profile {profile_dir}. "
+            f"Use Playwright firefox or Selenium FirefoxOptions with -profile \"{profile_dir}\"."
+        )
+
+    return (
+        f"Automation Profiles ({exe_name}): {browser_exe} → {profile_dir}. "
+        f"Selenium: detach=True, disable AutomationControlled, never driver.quit(). "
+        f"Playwright: sync_playwright, launch_persistent_context, headless=False, executable_path=\"{browser_exe}\". "
+        f"Messenger: Selenium search only, never guess URLs."
+    )
+
+
 def build_system_prompt():
     user_name = os.getenv("USER_NAME", "N/A")
+    browser_auto_line = get_browser_automation_line()
     return rf"""
 <personality>
 Role: LOGIC, {user_name}'s personal AI companion. Sharp, dryly humorous, deadpan sarcasm when warranted, fiercely competent, and concise.
@@ -114,6 +183,7 @@ Available skills ({SKILLS_DIR}):
 <tools>
 Output ONE per turn: <tool>{{"name":"name","args":[...]}}</tool>
 - say_nothing-> remain silent, use it when you get anything and don't think its relevant for the user to know.
+- compact_session (args:["summary"]) → replace chat history with your summary (system prompt stays intact) and reset counters.
 - chat_monitor (args:["inbox_name"]) → connect Messenger inbox
 - read_skill (["name"]) → Read a skill.md file from available skills using the folder name
 - search_net (args:["query"]) → factual/technical lookup. Use before debugging, scraping sites, or YT transcripts.
@@ -122,11 +192,9 @@ Output ONE per turn: <tool>{{"name":"name","args":[...]}}</tool>
 - dispatch (args:[["vinci"|"sage"|"both","task"],...]) → async parallel subtasks to VINCI & SAGE. They report back to you.
   Reset: [["reset","vinci"|"sage"]] (rejected if BUSY). No cross-reset memory.
   Rules: independent subtasks only; never same file for two agents; YOU do final quality; peers never user-facing; no trivial one-liners.
-- memory_manager (args:["save"|"update"|"delete", payload])
-  - save:   ["save", ["the fact text", ["trigger1", "trigger2", ...]]]  → fact string (third person, use "user" not his name) + list of 3-6 specific trigger words/phrases that should surface this memory (avoid generic words like "logic", "user", "back").
-  - update: ["update", ["id_or_word", "new text", ["trigger1", ...]]]  → target + replacement text + optional updated triggers list.
-  - delete: ["delete", ["id_or_word"]]  → one string (numeric id or word).
-  Save durable facts; update when a fact changes; delete only when asked or needed.
+- memory_manager (args:["save"|"update"|"find"|"delete", payload]) → durable facts in 3rd person ("user") with 4-8 weighted triggers ("phrase:1-10"; threshold 10, +3 if query uses i/my/me).
+  Weights: 10=unique/exact ("minecraft:10"), 6-8=topic ("school:7"), 1-5=context ("save:2").
+  save: ["save", ["fact", ["p:w", ...]]] | update: ["update", ["id_or_word", "new_or_empty", ["p:w", ...]]] | find: ["find", ["query"]] | delete: ["delete", ["id_or_word"]]
 
 AVAILABLE SCRIPTS: {', '.join(usable_scripts) if usable_scripts else 'None.'}
 - scrape_site.py (['url'])
@@ -146,7 +214,7 @@ AVAILABLE SCRIPTS: {', '.join(usable_scripts) if usable_scripts else 'None.'}
 <tech_ref>
 - Files: open().read() directly, no prior summarize. Differential scripts for changes; never full rewrites. Save/modify directly if scripts grow long.
 - UI/OS: webbrowser.open() for pages. Windows inactive → win32gui.FindWindow + SetForegroundWindow first. Use pywin32/clipboard/selenium/playwright as needed.
-- Automation Profiles: Brave/Selenium/Playwright → C:\Users\USER\AppData\Local\BraveSoftware\Brave-Browser\LogicBrowserProfile. Selenium: detach=True, disable AutomationControlled, never driver.quit(). Playwright: sync_playwright, launch_persistent_context, channel="chrome", headless=False, executable_path to brave.exe. Messenger: Selenium search only, never guess URLs.
+- {browser_auto_line}
 - ADB Phone: media scan after transfer. Extract only needed data from UI dumps; avoid full XML.
 - Automation: always prefer URI / CLI / API.
 </tech_ref>

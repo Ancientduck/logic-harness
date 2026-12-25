@@ -4,8 +4,16 @@ import shutil
 import subprocess
 
 def run_es(args_list):
-    es_bin = shutil.which("es.exe") or r"C:\Program Files (x86)\Everything\es.exe"
-    if not os.path.exists(es_bin) and not shutil.which("es.exe"):
+    es_bin = shutil.which("es.exe")
+    if not es_bin:
+        for env_key in ("ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"):
+            root = os.environ.get(env_key, "")
+            if root:
+                cand = os.path.join(root, "Everything", "es.exe")
+                if os.path.exists(cand):
+                    es_bin = cand
+                    break
+    if not es_bin or not os.path.exists(es_bin):
         return None
     try:
         cmd = [es_bin] + args_list

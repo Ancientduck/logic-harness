@@ -29,7 +29,7 @@ def _find_chrome():
         _p = os.path.join(os.environ.get(_e, ""), "Google", "Chrome", "Application", "chrome.exe")
         if os.path.exists(_p):
             return _p
-    return r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"
+    return os.path.join(os.environ.get("ProgramFiles(x86)") or os.path.join(os.environ.get("SystemDrive", "C:") + os.sep, "Program Files (x86)"), "Google", "Chrome", "Application", "chrome.exe")
 def is_process_running(process_name):
     for proc in psutil.process_iter(['name']):
         if process_name.lower() in proc.info['name'].lower():

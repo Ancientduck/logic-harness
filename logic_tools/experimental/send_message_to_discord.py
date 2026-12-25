@@ -4,8 +4,21 @@ import time
 import subprocess
 from playwright.sync_api import sync_playwright
 
-CHROME_PATH = r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe"
-PROFILE_PATH = ros.path.expandvars(r"%LOCALAPPDATA%\BraveSoftware\Brave-Browser\LogicBrowserProfile")
+def _find_brave():
+    import shutil
+    found = shutil.which("brave") or shutil.which("brave.exe")
+    if found:
+        return found
+    for env_key in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
+        root = os.environ.get(env_key, "")
+        if root:
+            candidate = os.path.join(root, "BraveSoftware", "Brave-Browser", "Application", "brave.exe")
+            if os.path.exists(candidate):
+                return candidate
+    return os.path.join(os.environ.get("PROGRAMFILES") or (os.environ.get("SystemDrive", "C:") + os.sep + "Program Files"), "BraveSoftware", "Brave-Browser", "Application", "brave.exe")
+
+CHROME_PATH = _find_brave()
+PROFILE_PATH = os.path.expandvars(r"%LOCALAPPDATA%\BraveSoftware\Brave-Browser\LogicBrowserProfile")
 PORT = 9222
 
 def ensure_chrome():

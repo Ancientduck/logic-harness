@@ -61,10 +61,10 @@ def get_default_browser_info():
                 break
 
     if not exe_path:
-        exe_path = os.path.join(os.environ.get("PROGRAMFILES", r"C:\Program Files"), "BraveSoftware", "Brave-Browser", "Application", "brave.exe")
+        exe_path = os.path.join(os.environ.get("PROGRAMFILES") or os.path.join(os.environ.get("SystemDrive", "C:") + os.sep, "Program Files"), "BraveSoftware", "Brave-Browser", "Application", "brave.exe")
 
     lower_exe = exe_path.lower()
-    local_app_data = os.environ.get("LOCALAPPDATA", r"C:\Users\USER\AppData\Local")
+    local_app_data = os.environ.get("LOCALAPPDATA") or os.path.expanduser(os.path.join("~", "AppData", "Local"))
     if "brave" in lower_exe:
         user_data_base = os.path.join(local_app_data, "BraveSoftware", "Brave-Browser")
     elif "chrome" in lower_exe:
@@ -72,7 +72,7 @@ def get_default_browser_info():
     elif "edge" in lower_exe or "msedge" in lower_exe:
         user_data_base = os.path.join(local_app_data, "Microsoft", "Edge")
     elif "opera" in lower_exe:
-        user_data_base = os.path.join(os.environ.get("APPDATA", r"C:\Users\USER\AppData\Roaming"), "Opera Software", "Opera Stable")
+        user_data_base = os.path.join(os.environ.get("APPDATA") or os.path.expanduser(os.path.join("~", "AppData", "Roaming")), "Opera Software", "Opera Stable")
     elif "vivaldi" in lower_exe:
         user_data_base = os.path.join(local_app_data, "Vivaldi", "User Data")
     else:

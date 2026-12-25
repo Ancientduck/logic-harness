@@ -14,7 +14,7 @@ import json
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 
-creds_path = "D:/Ai/logic/logic_tools/oauth_token_files/google_calendar_drive_oauth.json"
+creds_path = "logic_tools/oauth_token_files/google_calendar_drive_oauth.json"  # relative to repo root
 with open(creds_path, 'r', encoding='utf-8') as f:
     token_data = json.load(f)
 

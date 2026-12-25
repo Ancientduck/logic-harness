@@ -154,7 +154,7 @@ def check_disk_space(issues):
 def check_minidumps(issues):
     log("\n=== BSOD Minidumps ===")
     try:
-        dump_dir = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "Minidump"
+        dump_dir = Path(os.environ.get("SystemRoot") or os.path.join(os.environ.get("SystemDrive", "C:") + os.sep, "Windows")) / "Minidump"
         cutoff = datetime.datetime.now() - datetime.timedelta(hours=48)
         dumps = []
         if os.path.exists(dump_dir):

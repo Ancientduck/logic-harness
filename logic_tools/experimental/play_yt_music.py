@@ -22,9 +22,18 @@ def is_chrome_debugging_running(port=9222):
 
 def launch_fresh_chrome(port=9222):
     options = Options()
-    local_app_data = os.environ.get("LOCALAPPDATA", r"C:\Users\USER\AppData\Local")
-    brave_path = os.path.join(local_app_data, "BraveSoftware", "Brave-Browser", "Application", "brave.exe")
-    options.binary_location = brave_path if os.path.exists(brave_path) else r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe"
+    import shutil
+    brave_path = shutil.which("brave") or shutil.which("brave.exe")
+    if not brave_path:
+        for env_key in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
+            root = os.environ.get(env_key, "")
+            if root:
+                cand = os.path.join(root, "BraveSoftware", "Brave-Browser", "Application", "brave.exe")
+                if os.path.exists(cand):
+                    brave_path = cand
+                    break
+    if brave_path:
+        options.binary_location = brave_path
     profile_dir = os.path.expandvars(r"%LOCALAPPDATA%\BraveSoftware\Brave-Browser\LogicBrowserProfile")
     options.add_argument(f"user-data-dir={profile_dir}")
     options.add_argument(f"--remote-debugging-port={port}")

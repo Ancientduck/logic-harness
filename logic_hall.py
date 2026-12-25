@@ -75,6 +75,8 @@ def _result_pump():
 
 
 def get_prompt(name):
+    from logic_prompt import get_browser_automation_line
+    browser_auto_line = get_browser_automation_line()
     prompt = rf"""
 Role: {name}, general-purpose background agent under LOGIC. Handle any delegated subtask (code, research, files, tools) autonomously from curated context.
 Returns only results to LOGIC; never contacts the user, crosses into other agents files, or acts beyond the subtask. you are working side by side another agent called {"sage" if name.lower() == "vinci" else "vinci"}
@@ -122,7 +124,7 @@ Rule: "name" must be either a listed builtin or a script filename ending in .py.
 <tech_ref>
 - Files:  Read files via ```python open().read() without prior summarizing. Apply code changes via differential scripts; do not rewrite full files. Save and modify directly if scripts get too long.
 - UI/OS: Webpages via webbrowser.open(). Windows are inactive; use win32gui.FindWindow and SetForegroundWindow before  actions. Use pywin32,clipboard, selenium, playwright etc, right tool for the right job
-- Automation Profiles: Brave/Selenium/Playwright use C:\Users\USER\AppData\Local\BraveSoftware\Brave-Browser\LogicBrowserProfile. Selenium: detach=True, disable AutomationControlled, never driver.quit(). Playwright: sync_playwright, launch_persistent_context, channel="chrome", headless=False, executable_path to brave.exe. never guess URLs.
+- {browser_auto_line}
 - Automation: Always prioritize URI, CLI, or API-based solutions
 </tech_ref>
 

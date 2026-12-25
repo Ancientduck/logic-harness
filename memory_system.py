@@ -1,13 +1,15 @@
-
 """
-memory_system.py  v4.0 — Trigger-based memory retrieval
-========================================================
-Lean rewrite. Memories carry explicit trigger words set at save time.
-Retrieval matches query tokens against triggers. No IDF, no concept
-expansion, no aspect rules.
+memory_system.py  v5.0 — Weighted trigger-based memory retrieval
+================================================================
+Memories carry weighted triggers set at save time as "phrase:weight"
+entries (integer/float 1..10 scale; unweighted legacy entries default
+to DEFAULT_WEIGHT). Retrieval sums non-overlapping matched trigger
+weights, adds SELF_BONUS when a first-person marker ("i", "my", "me",
+"mine", "myself") is present AND at least one trigger matched, and
+surfaces memories scoring >= THRESHOLD (10).
 
-Drop-in replacement: same DB (adds `triggers` column), same function
-names, same call_tool() interface.
+Drop-in replacement: same DB schema (`triggers` column stores
+"trigger:weight,..."), same function names, same call_tool() interface.
 """
 
 from __future__ import annotations
@@ -17,29 +19,14 @@ from datetime import datetime, timezone, timedelta
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Iterable
 
 # ── config ──────────────────────────────────────────────────────────────────
-DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "memory", "Memory.db")
-MIN_SCORE = 0.70          # minimum trigger-overlap score to surface
-MAX_HITS  = 8             # default retrieval cap
-
-# ── generic-trigger blacklist (v4.1) ────────────────────────────────────────
-GENERIC_TRIGGERS = frozenset({
-    "game", "games", "play", "player", "age", "open", "source",
-    "math", "magic", "stuff", "thing", "things", "idea", "ideas",
-    "good", "bad", "fun", "cool", "nice", "hard", "easy",
-})
-
-def is_generic_trigger(t: str) -> bool:
-    """True when a trigger is too common to carry a memory on its own."""
-    if not t:
-        return True
-    if t.isdigit() or len(t) <= 2:
-        return True
-    if t in GENERIC_TRIGGERS:
-        return True
-    if re.match(r'^(19|20)\d{2}$', t):
-        return True
-    return False
-BST       = timezone(timedelta(hours=6))
+DB_PATH        = os.path.join(os.path.dirname(os.path.abspath(__file__)), "memory", "Memory.db")
+THRESHOLD      = 10.0     # minimum weighted points to surface a memory
+MIN_SCORE      = 1.0      # normalized threshold (points / THRESHOLD)
+SELF_BONUS     = 3.0      # bonus points if query uses i/my/me/mine/myself AND best matched trigger >= 7
+SELF_MIN_TRIG  = 7.0      # minimum single matched trigger weight required to unlock SELF_BONUS
+DEFAULT_WEIGHT = 5.0      # fallback weight for legacy unweighted triggers
+MAX_HITS       = 8        # default retrieval cap
+BST            = timezone(timedelta(hours=6))
 
 FILLER_WORDS = frozenset(
     "i me my mine myself we us our ours ourselves you your yours yourself "
@@ -53,7 +40,7 @@ FILLER_WORDS = frozenset(
     "such than like only own same here there now then already yet really "
     "right well back got get go going been ok okay yes yeah sure thing "
     "things let know think see want need make take come give say tell "
-    "try use find look feel seem keep start help show hear run move live "
+    "try use find look feel seem keep start help show hear run move "
     "believe happen hold bring turn leave call must shall able "
     "please thanks thank hello hi hey good great nice".split()
 )
@@ -72,12 +59,87 @@ def _now() -> str:
 def tokenize(text: str) -> List[str]:
     return re.findall(r"[a-z0-9]+(?:'[a-z]+)?", text.lower())
 
+def _singular(tok: str) -> str:
+    """Tiny safe singularizer for plural matching in multi-word token sets."""
+    if len(tok) <= 3:
+        return tok
+    if tok.endswith("'s") and len(tok) > 3:
+        return tok[:-2]
+    if tok.endswith("ies") and len(tok) > 4:
+        return tok[:-3] + "y"
+    if tok.endswith("es") and len(tok) > 4 and tok[-3] in "sxzho":
+        return tok[:-2]
+    if tok.endswith("s") and not tok.endswith("ss"):
+        return tok[:-1]
+    return tok
+
 def content_tokens(text: str) -> List[str]:
     return [t for t in tokenize(text) if t not in FILLER_WORDS and len(t) > 1]
 
 def split_into_sentences(text: str) -> List[str]:
     parts = re.split(r'(?<=[.!?])\s+', text.strip())
     return [s.strip() for s in parts if s.strip()]
+
+def parse_trigger_entry(raw: str) -> Optional[Tuple[str, float]]:
+    """
+    Parse a single trigger entry like "school:7", "what school:10", or legacy "school".
+    Returns (lowercase_phrase, weight) or None if empty.
+    """
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    if ":" in s:
+        phrase_part, weight_part = s.rsplit(":", 1)
+        w_str = weight_part.strip()
+        try:
+            w = float(w_str)
+            if 0.0 < w <= 10.0 and phrase_part.strip():
+                return (phrase_part.strip().lower(), w)
+        except ValueError:
+            pass
+    return (s.lower(), DEFAULT_WEIGHT)
+
+def format_trigger_entry(phrase: str, weight: float) -> str:
+    p = phrase.strip().lower()
+    if abs(weight - round(weight)) < 1e-6:
+        return f"{p}:{int(round(weight))}"
+    return f"{p}:{weight:g}"
+
+def normalize_triggers(triggers: Optional[Sequence[Any]]) -> List[str]:
+    """Normalize a list of trigger strings (or dicts) into 'phrase:weight' strings."""
+    if not triggers:
+        return []
+    out: List[str] = []
+    seen: Dict[str, int] = {}
+    for item in triggers:
+        if isinstance(item, dict):
+            p = str(item.get("trigger") or item.get("word") or item.get("phrase") or "").strip().lower()
+            w_raw = item.get("weight", DEFAULT_WEIGHT)
+            try:
+                w = max(0.5, min(10.0, float(w_raw)))
+            except (TypeError, ValueError):
+                w = DEFAULT_WEIGHT
+            if not p:
+                continue
+            entry = format_trigger_entry(p, w)
+        else:
+            parsed = parse_trigger_entry(str(item))
+            if not parsed:
+                continue
+            p, w = parsed
+            entry = format_trigger_entry(p, w)
+        if p in seen:
+            # Keep higher weight if duplicated
+            old_p, old_w = parse_trigger_entry(out[seen[p]])  # type: ignore
+            if w > old_w:
+                out[seen[p]] = entry
+        else:
+            seen[p] = len(out)
+            out.append(entry)
+    return out
+
+def _split_trigger_csv(csv_str: str) -> List[str]:
+    return [t.strip() for t in (csv_str or "").split(",") if t.strip()]
 
 def gate_reason(query: str) -> str:
     q = query.strip()
@@ -99,8 +161,7 @@ def is_meta_query(query: str) -> bool:
         r"^(?:who|what)\s+am\s+i\s*[?.!]*$", q))
 
 def is_user_scoped_memory(text: str) -> bool:
-    t = text.lower()
-    return bool(re.search(r"\buser\b", t))
+    return bool(re.search(r"\buser\b", text.lower()))
 
 
 # ── data classes ────────────────────────────────────────────────────────────
@@ -190,11 +251,9 @@ class MemoryStore:
                 created_at TEXT DEFAULT CURRENT_TIMESTAMP
             )
         """)
-        # migrate: add triggers column if missing
         cols = {row[1] for row in cur.execute("PRAGMA table_info(sentences)")}
         if "triggers" not in cols:
             cur.execute("ALTER TABLE sentences ADD COLUMN triggers TEXT NOT NULL DEFAULT ''")
-        # migrate: ensure history has created_at
         h_cols = {row[1] for row in cur.execute("PRAGMA table_info(history)")}
         if "created_at" not in h_cols:
             if "at" in h_cols:
@@ -218,7 +277,7 @@ class MemoryStore:
 
     def _record_from_row(self, row: sqlite3.Row) -> MemoryRecord:
         slots = [s for s in (row["slots"] or "").split(",") if s]
-        triggers = [t.strip() for t in (row["triggers"] or "").split(",") if t.strip()]
+        triggers = _split_trigger_csv(row["triggers"] or "")
         return MemoryRecord(
             id=row["id"], text=row["text"], slots=slots, triggers=triggers,
             state_key=row["state_key"] or "", state_value=row["state_value"] or "",
@@ -234,8 +293,7 @@ class MemoryStore:
         row = self._row(memory_id)
         if not row:
             return None
-        rec = self._record_from_row(row)
-        return rec.to_dict()
+        return self._record_from_row(row).to_dict()
 
     def _log(self, memory_id: int, action: str, before: Optional[Dict], after: Optional[Dict], reason: str = ""):
         cols = {row[1] for row in self._conn.execute("PRAGMA table_info(history)")}
@@ -257,7 +315,7 @@ class MemoryStore:
                  json.dumps(after) if after else None,
                  reason))
 
-    # ── sent dedup (in-memory only, no extra files) ─────────────────────────
+    # ── sent dedup (in-memory only) ─────────────────────────────────────────
     def reset_sent(self) -> Dict[str, Any]:
         self._sent_ids.clear()
         return {"ok": True, "action": "reset_sent"}
@@ -271,12 +329,90 @@ class MemoryStore:
     def _unmark_sent(self, memory_ids: Iterable[int]):
         self._sent_ids.difference_update(int(i) for i in memory_ids)
 
-    # ── scoring ─────────────────────────────────────────────────────────────
+    # ── scoring (v5.0 weighted triggers + self marker) ──────────────────────
+    def _match_record_triggers(
+        self,
+        rec: MemoryRecord,
+        q_lower: str,
+        q_content_set: set[str],
+        q_content_singular: set[str],
+        has_self: bool,
+    ) -> Tuple[float, List[Tuple[str, float]], List[str]]:
+        """
+        Return (total_points, kept_matches[(phrase, weight)], subsumed_phrases).
+        Matching rules:
+          1. Exact phrase boundary match (allows simple plural/possessive suffix on end).
+             Filler words are NOT stripped for phrase checks, so "what school" stays literal.
+          2. Token-subset fallback ONLY when trigger has >= 2 content tokens
+             (so multi-word concepts like "game save" still match "save my game").
+          3. Greedy subsumption prevents overlapping triggers from double-counting
+             (e.g. "which school:10" subsumes "school:7"; "game save:10" subsumes "game:2" & "save:2").
+          4. SELF_BONUS (+3) is added once if has_self AND max matched trigger weight >= SELF_MIN_TRIG (7).
+        """
+        raw_matches: List[Tuple[str, float, frozenset[str], bool]] = []
+        for entry in rec.triggers:
+            parsed = parse_trigger_entry(entry)
+            if not parsed:
+                continue
+            phrase, weight = parsed
+            if not phrase:
+                continue
+
+            phrase_tokens = tokenize(phrase)
+            t_content = frozenset(_singular(t) for t in content_tokens(phrase))
+            if not t_content:
+                # Fallback to raw tokens if trigger consists solely of filler words
+                t_content = frozenset(_singular(t) for t in phrase_tokens)
+
+            matched = False
+            exact = False
+
+            # 1. Exact literal phrase match (with optional plural/possessive on final word)
+            pattern = rf"(?<![a-z0-9]){re.escape(phrase)}(?:s|es|'s)?(?![a-z0-9])"
+            if re.search(pattern, q_lower):
+                matched = True
+                exact = True
+            # 2. Content-token subset fallback ONLY when trigger has >= 2 real content tokens
+            # (never fall back to raw filler tokens, and never allow empty-set subset matches)
+            elif len(content_tokens(phrase)) >= 2:
+                raw_t = frozenset(content_tokens(phrase))
+                sing_t = frozenset(_singular(t) for t in raw_t)
+                if raw_t.issubset(q_content_set) or sing_t.issubset(q_content_singular):
+                    matched = True
+
+            if matched:
+                raw_matches.append((phrase, weight, t_content, exact))
+
+        if not raw_matches:
+            return 0.0, [], []
+
+        # Deduplicate/subsume overlapping triggers: highest weight, then most content tokens, then exact phrase
+        raw_matches.sort(key=lambda m: (m[1], len(m[2]), 1 if m[3] else 0, len(m[0])), reverse=True)
+
+        kept: List[Tuple[str, float]] = []
+        subsumed: List[str] = []
+        covered_tokens: set[str] = set()
+        total = 0.0
+
+        for phrase, weight, t_content, _exact in raw_matches:
+            if t_content and t_content.issubset(covered_tokens):
+                subsumed.append(phrase)
+                continue
+            kept.append((phrase, weight))
+            total += weight
+            covered_tokens.update(t_content)
+
+        if has_self and kept and max(w for _, w in kept) >= SELF_MIN_TRIG:
+            total += SELF_BONUS
+
+        return total, kept, subsumed
+
     def _score_prompt(self, prompt: str) -> Tuple[List[SearchHit], Dict[str, Any]]:
         records = self._all_records()
         diag: Dict[str, Any] = {
             "prompt": prompt, "total_memories": len(records),
-            "gate": "open", "query_tokens": [], "hits": [],
+            "gate": "open", "query_tokens": [], "self_marker": False,
+            "threshold": THRESHOLD, "hits": [],
         }
 
         q = prompt.strip()
@@ -302,74 +438,70 @@ class MemoryStore:
             diag["gate"] = gated
             return [], diag
 
+        q_lower = q.lower()
         q_tokens = content_tokens(q)
-        q_token_set = set(q_tokens)
+        q_content_set = set(q_tokens)
+        q_content_singular = {_singular(t) for t in q_tokens}
+        has_self = bool(SELF_MARKER.search(q))
         diag["query_tokens"] = q_tokens
+        diag["self_marker"] = has_self
 
         if not q_tokens:
             diag["gate"] = "no_content_tokens"
             return [], diag
 
         scored: List[SearchHit] = []
+        near_misses: List[Dict[str, Any]] = []
+
         for rec in records:
             if not rec.triggers:
-                # fallback: match against content tokens of the memory text
+                # Fallback for triggerless memories: match content tokens against text
                 mem_tokens = set(content_tokens(rec.text))
                 if not mem_tokens:
                     continue
-                overlap = q_token_set & mem_tokens
+                overlap = q_content_set & mem_tokens
                 if not overlap:
                     continue
                 overlap_count = len(overlap)
-                score = 0.35 if overlap_count == 1 else 0.60 if overlap_count == 2 else 0.85 if overlap_count >= 3 else 0.0
-                scored.append(SearchHit(
-                    rec.id, rec.text, rec.slots, rec.state_key,
-                    min(score, 1.0), [f"text_fallback:{','.join(sorted(overlap))}"]
-                ))
+                points = 4.0 if overlap_count == 1 else 7.0 if overlap_count == 2 else 10.0
+                if has_self:
+                    points += SELF_BONUS
+                if points >= THRESHOLD:
+                    score = points / THRESHOLD
+                    why = f"text_fallback:{','.join(sorted(overlap))}"
+                    if has_self:
+                        why += f"+self({SELF_BONUS:g})"
+                    scored.append(SearchHit(rec.id, rec.text, rec.slots, rec.state_key, score, [why]))
                 continue
 
-            # trigger matching
-            matched_triggers = set()
-            q_lower = q.lower()
-            for t in rec.triggers:
-                t_clean = t.strip().lower()
-                if not t_clean:
-                    continue
-                # 1. Exact phrase in prompt
-                pattern = rf"(?<![a-z0-9]){re.escape(t_clean)}(?:s|es)?(?![a-z0-9])"
-                if re.search(pattern, q_lower):
-                    matched_triggers.add(t_clean)
-                    continue
-                # 2. All content tokens of trigger present in query tokens
-                t_tokens = set(content_tokens(t_clean))
-                if t_tokens and t_tokens.issubset(q_token_set):
-                    matched_triggers.add(t_clean)
-
-            if not matched_triggers:
+            total, kept, subsumed = self._match_record_triggers(
+                rec, q_lower, q_content_set, q_content_singular, has_self
+            )
+            if not kept:
                 continue
 
-            overlap_count = len(matched_triggers)
+            trig_desc = ",".join(f"{p}:{w:g}" for p, w in kept)
+            if has_self and max(w for _, w in kept) >= SELF_MIN_TRIG:
+                trig_desc += f"+self({SELF_BONUS:g})"
 
-            if overlap_count == 1:
-                trig = next(iter(matched_triggers))
-                # a lone generic trigger ("2026", "game", "age", "math") is not enough;
-                # a lone specific trigger ("pathfinder", "gpa", "hsc") still counts.
-                if is_generic_trigger(trig):
-                    continue
-                score = 0.70
-            elif overlap_count == 2:
-                score = 0.80
-            else:                       # 3 or more
-                score = 0.90
-
-            if score >= MIN_SCORE:
+            if total >= THRESHOLD:
+                score = total / THRESHOLD
                 scored.append(SearchHit(
                     rec.id, rec.text, rec.slots, rec.state_key,
-                    score, [f"triggers:{','.join(sorted(matched_triggers))}"]
+                    score, [f"triggers:{trig_desc}"]
                 ))
+            else:
+                near_misses.append({
+                    "id": rec.id, "points": round(total, 2),
+                    "matched": [f"{p}:{w:g}" for p, w in kept],
+                    "subsumed": subsumed,
+                })
 
         scored.sort(key=lambda h: h.score, reverse=True)
         diag["hits"] = [h.as_dict() for h in scored]
+        if near_misses:
+            near_misses.sort(key=lambda x: x["points"], reverse=True)
+            diag["near_misses"] = near_misses[:5]
         return scored, diag
 
     def retrieve_hits(self, prompt: str, limit: Optional[int] = None, *,
@@ -378,7 +510,6 @@ class MemoryStore:
         hits, diag = self._score_prompt(prompt)
 
         hidden = 0
-        # Never send already sent memories
         if self.sent_dedup_enabled and not include_sent and self._sent_ids:
             before_len = len(hits)
             hits = [h for h in hits if h.sentence_id not in self._sent_ids]
@@ -408,10 +539,11 @@ class MemoryStore:
         return {"ok": True, "action": "explain", **diag}
 
     # ── save ────────────────────────────────────────────────────────────────
-    def _insert(self, sentence: str, slots: Optional[List[str]], triggers: Optional[List[str]],
+    def _insert(self, sentence: str, slots: Optional[List[str]], triggers: Optional[List[Any]],
                 source: str, reason: str = "created") -> Dict[str, Any]:
         slot_str = ",".join(slots) if slots else ""
-        trigger_str = ",".join(triggers) if triggers else ""
+        norm_trigs = normalize_triggers(triggers)
+        trigger_str = ",".join(norm_trigs)
         now = _now()
         cur = self._conn.execute(
             "INSERT INTO sentences (text, slots, triggers, state_key, state_value, state_kind, "
@@ -424,7 +556,7 @@ class MemoryStore:
         return after or {}
 
     def save(self, text: Any, *, slots: Optional[List[str]] = None,
-             triggers: Optional[List[str]] = None,
+             triggers: Optional[List[Any]] = None,
              source: str = "", auto_update: bool = True) -> Dict[str, Any]:
         if isinstance(text, (list, tuple)):
             chunks = []
@@ -453,7 +585,7 @@ class MemoryStore:
     # ── update ──────────────────────────────────────────────────────────────
     def update(self, memory_id: Optional[int] = None, text: str = "", *,
                match: Optional[str] = None, slots: Optional[List[str]] = None,
-               triggers: Optional[List[str]] = None,
+               triggers: Optional[List[Any]] = None,
                all_matches: bool = False, reason: str = "manual_update") -> Dict[str, Any]:
         targets = []
         if memory_id is not None:
@@ -482,7 +614,7 @@ class MemoryStore:
             if slots is not None:
                 sets.append("slots=?"); vals.append(",".join(slots))
             if triggers is not None:
-                sets.append("triggers=?"); vals.append(",".join(triggers))
+                sets.append("triggers=?"); vals.append(",".join(normalize_triggers(triggers)))
             sets.append("updated_at=?"); vals.append(_now())
             vals.append(row["id"])
             self._conn.execute(f"UPDATE sentences SET {','.join(sets)} WHERE id=?", vals)
@@ -501,7 +633,6 @@ class MemoryStore:
         if target is None:
             return {"ok": False, "error": "no target specified"}
 
-        # by id
         if isinstance(target, int) or (isinstance(target, str) and target.isdigit()):
             mid = int(target)
             before = self._snapshot(mid)
@@ -514,7 +645,6 @@ class MemoryStore:
             self._unmark_sent([mid])
             return {"ok": True, "action": "delete", "deleted": [before]}
 
-        # by word match
         if isinstance(target, str):
             rows = self._conn.execute(
                 "SELECT * FROM sentences WHERE text LIKE ?", (f"%{target}%",)).fetchall()
@@ -617,7 +747,7 @@ class MemoryStore:
                 "rendered": format_hits(hits)}
 
     def update_from_prompt(self, prompt: str, *, source: str = "prompt") -> Dict[str, Any]:
-        return {"ok": True, "action": "update_from_prompt", "note": "deprecated in v4"}
+        return {"ok": True, "action": "update_from_prompt", "note": "deprecated in v5"}
 
 
 # ── tool handlers ───────────────────────────────────────────────────────────
@@ -747,7 +877,7 @@ def main(argv: Optional[List[str]] = None):
     args = argv if argv is not None else sys.argv[1:]
 
     if not args:
-        print("memory_system v4.0 (interactive mode)")
+        print("memory_system v5.0 (weighted triggers, interactive mode)")
         print("Type a message to retrieve memories.")
         print("Commands:")
         print("  /reset, /reset_sent -> reset sent memories tracking")
@@ -783,7 +913,6 @@ def main(argv: Optional[List[str]] = None):
                 print("  [All memories cleared]")
                 continue
 
-            # Standard retrieval: do not return already sent, mark new hits as sent
             hits, hidden = store.retrieve_hits(user_msg, include_sent=False, mark_sent=True)
             rendered = format_hits(hits)
             if not rendered:
