@@ -1,20 +1,14 @@
 """
-memory_system.py  v5.0 — Weighted trigger-based memory retrieval
+memory_system.py  v5.1 — Weighted trigger-based memory retrieval
 ================================================================
-Memories carry weighted triggers set at save time as "phrase:weight"
-entries (integer/float 1..10 scale; unweighted legacy entries default
-to DEFAULT_WEIGHT). Retrieval sums non-overlapping matched trigger
-weights, adds SELF_BONUS when a first-person marker ("i", "my", "me",
-"mine", "myself") is present AND at least one trigger matched, and
-surfaces memories scoring >= THRESHOLD (10).
-
-Drop-in replacement: same DB schema (`triggers` column stores
-"trigger:weight,..."), same function names, same call_tool() interface.
+Lightweight stdlib-only retrieval: weighted "phrase:weight" triggers,
+comma-safe CSV parsing, conservative stemming/irregulars, compact
+synonym canonicalization, typo tolerance (edit distance 1 for len>=5),
+idiom-safe SELF_BONUS, and greedy subsumption.
 """
-
 from __future__ import annotations
 import json, os, re, sqlite3, sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone, timedelta
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Iterable
 
@@ -50,17 +44,138 @@ GREETING_RE = re.compile(
     r"sup|what'?s?\s*up|yo|howdy|greetings?)\s*[!.?,]*\s*$", re.I
 )
 
+# Polite imperatives addressed to the assistant ("help me", "tell me") should not count as ownership.
+REQUEST_ME_RE = re.compile(
+    r"\b(?:help|tell|show|give|let|remind|ask|send|teach|guide|walk|stop|ping|notify|message|explain\s+to)\s+me\b",
+    re.I,
+)
 SELF_MARKER = re.compile(r"\b(?:i|my|me|mine|myself)\b", re.I)
+
+# Third-party possessives ("brother's birthday") should block SELF_BONUS on the following word.
+OTHER_POSS_RE = re.compile(
+    r"\b(?:brother|sister|mom|mother|dad|father|friend|nephew|niece|uncle|aunt|"
+    r"cousin|wife|husband|partner|boss|teacher|his|her|their|someone|somebody)(?:'s)\s+"
+    r"([a-z0-9_]+(?:\s+[a-z0-9_]+)?)",
+    re.I,
+)
+
+COMMA_SPLIT_RE = re.compile(r",(?!(?:[0-9]{3})(?:\D|$))")
+THOUSANDS_RE = re.compile(r"(\d),(\d{3})(?!\d)")
+
+# Conservative irregulars and adjective forms (keeps _stem safe and predictable).
+IRREGULARS = {
+    "slept": "sleep", "sleeping": "sleep", "sleepy": "sleep", "asleep": "sleep",
+    "gave": "give", "got": "get", "went": "go", "bought": "buy",
+    "ran": "run", "wrote": "write", "taught": "teach", "caught": "catch",
+    "built": "build", "spent": "spend", "lent": "lend", "sent": "send",
+    "made": "make", "took": "take", "knew": "know", "felt": "feel",
+    "kept": "keep", "lost": "lose", "won": "win", "died": "die",
+    "paid": "pay", "said": "say", "seen": "see", "done": "do",
+    "dusty": "dust", "rainy": "rain", "risky": "risk", "grimy": "grime",
+    "noisy": "noise", "salty": "salt", "cloudy": "cloud",
+    "exhausted": "tired", "drained": "tired", "fatigue": "tired", "fatigued": "tired",
+    "studied": "study", "studying": "study", "studies": "study",
+    "tried": "try", "trying": "try", "cried": "cry",
+    "lifted": "lift", "lifting": "lift",
+    "cleaned": "clean", "cleaning": "clean",
+    "prebuffed": "prebuff", "prebuffing": "prebuff",
+    "overclocked": "overclock", "overclocking": "overclock",
+    "reviewed": "review", "reviewing": "review",
+    "protested": "protest", "protesting": "protest",
+    "typed": "type", "typing": "type",
+    "backed": "backup", "backups": "backup",
+    "casually": "casual", "formally": "formal", "persistently": "persistent",
+}
+
+NO_STEM = frozenset({
+    "this", "his", "yes", "was", "has", "does", "news", "series", "species",
+    "class", "glass", "pass", "less", "boss", "loss", "miss", "chess", "press",
+    "dress", "stress", "access", "process", "address", "progress", "success",
+    "only", "very", "really", "early", "daily", "family", "reply", "apply",
+    "supply", "simply", "july", "holy", "ugly", "ally", "belly", "bully",
+    "silly", "rally", "tally", "fully", "newly", "truly",
+    "thing", "bring", "sing", "ring", "king", "wing", "spring", "string",
+    "nothing", "something", "anything", "everything", "morning", "evening",
+    "bed", "red", "fed", "led", "wed", "need", "feed", "seed", "speed",
+    "shed", "sled", "used", "based", "fixed", "mixed",
+})
+
+# Small, general synonym map: surface word -> canonical word used in triggers.
+SYNONYM_MAP = {
+    "nation": "country", "homeland": "country", "nationality": "country",
+    "bro": "brother", "bhai": "brother", "vaiya": "brother", "sibling": "brother",
+    "buddy": "friend", "buddies": "friend", "mate": "friend", "mates": "friend", "pal": "friend",
+    "tunes": "music", "track": "music", "tracks": "music", "playlist": "music", "audio": "music",
+    "dumbbell": "gym", "dumbbells": "gym", "barbell": "gym", "weights": "gym", "bench": "gym",
+    "exercise": "workout", "cardio": "workout",
+    "gpu": "gpu", "vram": "gpu", "nvidia": "gpu",
+    "modem": "router", "hotspot": "wifi",
+    "nudge": "hints", "hint": "hints", "clue": "hints", "clues": "hints", "tip": "hints",
+    "riddle": "puzzle", "riddles": "puzzle", "enigma": "puzzle",
+    "robotic": "formal", "stiff": "formal", "corporate": "formal",
+    "relaxed": "casual", "informal": "casual", "chill": "casual",
+    "daab": "dab", "coconut": "dab", "nariyel": "dab",
+    "uni": "university", "varsity": "university", "major": "cse",
+    "critic": "reviews", "critics": "reviews", "verdict": "reviews", "journalist": "reviews",
+    "grime": "dust", "dirty": "dust", "filthy": "dust",
+    "betray": "spoiler", "betrays": "spoiler", "twist": "spoiler", "twists": "spoiler",
+    "assassin": "rogue", "thief": "rogue", "shadow": "stealth",
+    "hexes": "dark magic", "curse": "dark magic", "curses": "dark magic",
+    "turning": "age",
+    "ranked": "competitive", "esports": "competitive",
+    "tenth": "ssc", "twelfth": "hsc",
+    "rigged": "unfair", "biased": "unfair",
+    "cloud": "drive", "gdrive": "drive",
+    "spoil": "spoiler", "spoilers": "spoiler",
+    "allnighter": "sleep",
+    "insomniac": "insomnia",
+}
+
+PHRASE_SYNONYMS = {
+    "graphics chip": "gpu",
+    "graphics card": "gpu",
+    "video card": "gpu",
+    "display card": "gpu",
+    "internet box": "router",
+    "wifi box": "router",
+    "wi fi": "wifi",
+    "wi-fi": "wifi",
+    "web app": "browser",
+    "web browser": "browser",
+    "main browser": "primary browser",
+    "hitting the books": "studying",
+    "hit the books": "studying",
+    "all nighter": "sleep",
+    "all-nighter": "sleep",
+    "chest day": "gym",
+    "leg day": "gym",
+    "tenth grade": "ssc",
+    "twelfth grade": "hsc",
+    "10th grade": "ssc",
+    "12th grade": "hsc",
+    "open world": "exploration",
+    "open worlds": "exploration",
+    "pre buff": "prebuff",
+    "pre-buff": "prebuff",
+    "pre buffing": "prebuff",
+    "pre-buffing": "prebuff",
+}
+
+_PHRASE_SYN_RES = [(re.compile(rf"(?<![a-z0-9_]){re.escape(src)}(?![a-z0-9_])"), dst) for src, dst in PHRASE_SYNONYMS.items()]
 
 # ── helpers ─────────────────────────────────────────────────────────────────
 def _now() -> str:
     return datetime.now(BST).strftime("%Y-%m-%d %H:%M:%S")
 
+def _normalize_text(text: str) -> str:
+    s = text.lower()
+    s = THOUSANDS_RE.sub(r"\1\2", s)
+    return s
+
 def tokenize(text: str) -> List[str]:
-    return re.findall(r"[a-z0-9]+(?:'[a-z]+)?", text.lower())
+    return re.findall(r"[a-z0-9_]+(?:'[a-z]+)?", _normalize_text(text))
 
 def _singular(tok: str) -> str:
-    """Tiny safe singularizer for plural matching in multi-word token sets."""
     if len(tok) <= 3:
         return tok
     if tok.endswith("'s") and len(tok) > 3:
@@ -73,18 +188,92 @@ def _singular(tok: str) -> str:
         return tok[:-1]
     return tok
 
+def _stem(tok: str) -> str:
+    t = tok.lower()
+    if t.endswith("'s") and len(t) > 3:
+        t = t[:-2]
+    if t in IRREGULARS:
+        return IRREGULARS[t]
+    if len(t) <= 3 or t in NO_STEM:
+        return t
+    if t.endswith("ies") and len(t) > 4:
+        return t[:-3] + "y"
+    if t.endswith("ing") and len(t) > 5:
+        base = t[:-3]
+        if len(base) >= 3 and base[-1] == base[-2]:
+            base = base[:-1]
+        return base
+    if t.endswith("ed") and len(t) > 4:
+        base = t[:-2]
+        if len(base) >= 3 and base[-1] == base[-2]:
+            base = base[:-1]
+        return base
+    if t.endswith("ly") and len(t) > 5:
+        return t[:-2]
+    if t.endswith("es") and len(t) > 4 and t[-3] in "sxzho":
+        return t[:-2]
+    if t.endswith("s") and not t.endswith("ss"):
+        return t[:-1]
+    return t
+
+def _damerau_is_1(a: str, b: str) -> bool:
+    """Fast check whether two strings are within Damerau-Levenshtein distance 1."""
+    la, lb = len(a), len(b)
+    if abs(la - lb) > 1 or a == b:
+        return a == b
+    if la == lb:
+        diffs = [i for i in range(la) if a[i] != b[i]]
+        if len(diffs) == 1:
+            return True
+        if len(diffs) == 2 and diffs[1] == diffs[0] + 1:
+            i, j = diffs
+            return a[i] == b[j] and a[j] == b[i]
+        return False
+    # length differs by 1: ensure a is shorter
+    if la > lb:
+        a, b = b, a
+        la, lb = lb, la
+    i = j = 0
+    skipped = False
+    while i < la and j < lb:
+        if a[i] == b[j]:
+            i += 1
+            j += 1
+        elif not skipped:
+            skipped = True
+            j += 1
+        else:
+            return False
+    return True
+
+def _is_fuzzy_token_ok(tok: str) -> bool:
+    return len(tok) >= 5 and any(c.isalpha() for c in tok)
+
+def _same_digits(a: str, b: str) -> bool:
+    return [c for c in a if c.isdigit()] == [c for c in b if c.isdigit()]
+
+def _fuzzy_match_1(a: str, b: str) -> bool:
+    la, lb = len(a), len(b)
+    if la < 5 or lb < 5 or abs(la - lb) > 1:
+        return False
+    if not _damerau_is_1(a, b):
+        return False
+    if not (any(c.isalpha() for c in a) and any(c.isalpha() for c in b)):
+        return False
+    return _same_digits(a, b)
+
 def content_tokens(text: str) -> List[str]:
     return [t for t in tokenize(text) if t not in FILLER_WORDS and len(t) > 1]
 
 def split_into_sentences(text: str) -> List[str]:
-    parts = re.split(r'(?<=[.!?])\s+', text.strip())
-    return [s.strip() for s in parts if s.strip()]
+    s = text.strip()
+    if not s:
+        return []
+    parts = re.split(r'(?<!\be\.g\.)(?<!\bi\.e\.)(?<!\bvs\.)(?<!\bmr\.)(?<!\bdr\.)(?<!\betc\.)(?<=[.!?])\s+', s, flags=re.I)
+    return [p.strip() for p in parts if p.strip()]
 
 def parse_trigger_entry(raw: str) -> Optional[Tuple[str, float]]:
-    """
-    Parse a single trigger entry like "school:7", "what school:10", or legacy "school".
-    Returns (lowercase_phrase, weight) or None if empty.
-    """
+    """Parse 'school:7', 'what school:10', or legacy 'school' -> (lowercase_phrase, weight)."""
     s = str(raw or "").strip()
     if not s:
         return None
@@ -106,7 +295,6 @@ def format_trigger_entry(phrase: str, weight: float) -> str:
     return f"{p}:{weight:g}"
 
 def normalize_triggers(triggers: Optional[Sequence[Any]]) -> List[str]:
-    """Normalize a list of trigger strings (or dicts) into 'phrase:weight' strings."""
     if not triggers:
         return []
     out: List[str] = []
@@ -129,8 +317,7 @@ def normalize_triggers(triggers: Optional[Sequence[Any]]) -> List[str]:
             p, w = parsed
             entry = format_trigger_entry(p, w)
         if p in seen:
-            # Keep higher weight if duplicated
-            old_p, old_w = parse_trigger_entry(out[seen[p]])  # type: ignore
+            _, old_w = parse_trigger_entry(out[seen[p]])  # type: ignore
             if w > old_w:
                 out[seen[p]] = entry
         else:
@@ -139,7 +326,8 @@ def normalize_triggers(triggers: Optional[Sequence[Any]]) -> List[str]:
     return out
 
 def _split_trigger_csv(csv_str: str) -> List[str]:
-    return [t.strip() for t in (csv_str or "").split(",") if t.strip()]
+    # Split on commas except thousands separators like "2,000".
+    return [t.strip() for t in COMMA_SPLIT_RE.split(csv_str or "") if t.strip()]
 
 def gate_reason(query: str) -> str:
     q = query.strip()
@@ -147,8 +335,7 @@ def gate_reason(query: str) -> str:
         return "empty"
     if GREETING_RE.match(q):
         return "greeting"
-    tokens = content_tokens(q)
-    if len(tokens) == 0:
+    if len(content_tokens(q)) == 0:
         return "no_content"
     return ""
 
@@ -156,15 +343,87 @@ def is_meta_query(query: str) -> bool:
     q = query.lower().strip()
     return bool(re.search(
         r"\b(?:what\s+(?:do\s+you|did\s+you)\s+(?:know|remember|store|have|saved?)|"
-        r"(?:show|list|tell)\s+(?:me\s+)?(?:all|every|my)\s+(?:memor|fact|info)|"
+        r"(?:show|list|tell)\s+(?:me\s+)?(?:(?:all|every)(?:\s+of)?\s+(?:my\s+)?|my\s+)(?:memor|fact|info)[a-z]*|"
         r"tell\s+me\s+about\s+(?:me|myself))\b|"
         r"^(?:who|what)\s+am\s+i\s*[?.!]*$", q))
 
 def is_user_scoped_memory(text: str) -> bool:
     return bool(re.search(r"\buser\b", text.lower()))
 
+def _expand_query_terms(q_norm: str, q_tokens: List[str]) -> Tuple[str, set[str], set[str], Dict[str, List[int]]]:
+    """Build normalized text with phrase synonyms, stemmed token set, and token positions."""
+    q_syn_text = q_norm
+    extra_tokens: set[str] = set()
+    for pat, dst in _PHRASE_SYN_RES:
+        if pat.search(q_norm):
+            q_syn_text += f" {dst}"
+            for tok in content_tokens(dst):
+                extra_tokens.add(tok)
+                extra_tokens.add(_stem(tok))
+    q_stemmed: set[str] = set()
+    positions: Dict[str, List[int]] = {}
+    for pos, tok in enumerate(q_tokens):
+        st = _stem(tok)
+        q_stemmed.add(tok)
+        q_stemmed.add(st)
+        positions.setdefault(tok, []).append(pos)
+        positions.setdefault(st, []).append(pos)
+        syn = SYNONYM_MAP.get(tok) or SYNONYM_MAP.get(st)
+        if syn:
+            q_syn_text += f" {syn}"
+            for st_tok in content_tokens(syn):
+                extra_tokens.add(st_tok)
+                extra_tokens.add(_stem(st_tok))
+                positions.setdefault(st_tok, []).append(pos)
+                positions.setdefault(_stem(st_tok), []).append(pos)
+    q_stemmed.update(extra_tokens)
+    return q_syn_text, set(q_tokens) | extra_tokens, q_stemmed, positions
+
+def _tokens_within_window(t_tokens: Sequence[str], positions: Dict[str, List[int]], max_span: int,
+                          q_long_tokens: Sequence[str] = ()) -> bool:
+    """Return True if all trigger tokens appear (exact or edit-1 fuzzy) within max_span positions."""
+    lists = []
+    for t in t_tokens:
+        lst = positions.get(t)
+        if not lst and q_long_tokens and _is_fuzzy_token_ok(t):
+            fuzzy_pos: List[int] = []
+            for qt in q_long_tokens:
+                if _fuzzy_match_1(t, qt) or _fuzzy_match_1(t, _stem(qt)):
+                    fuzzy_pos.extend(positions.get(qt, ()))
+            lst = fuzzy_pos or None
+        if not lst:
+            return False
+        lists.append(lst)
+    # Check anchors from shortest position list for speed.
+    lists.sort(key=len)
+    for anchor in lists[0]:
+        lo = hi = anchor
+        ok = True
+        for lst in lists[1:]:
+            best = min(lst, key=lambda p: abs(p - anchor))
+            lo2 = min(lo, best)
+            hi2 = max(hi, best)
+            if hi2 - lo2 > max_span:
+                ok = False
+                break
+            lo, hi = lo2, hi2
+        if ok:
+            return True
+    return False
 
 # ── data classes ────────────────────────────────────────────────────────────
+@dataclass
+class CompiledTrigger:
+    phrase: str
+    norm_phrase: str
+    weight: float
+    pattern: re.Pattern[str]
+    raw_content: Tuple[str, ...]
+    stem_content: Tuple[str, ...]
+    t_content: frozenset[str]
+    is_single_word: bool
+    hyphen_norm: str
+
 @dataclass
 class MemoryRecord:
     id: int
@@ -177,6 +436,7 @@ class MemoryRecord:
     created_at: str
     updated_at: str
     source: str
+    compiled_triggers: List[CompiledTrigger] = field(default_factory=list, repr=False)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -199,6 +459,41 @@ class SearchHit:
         return {"id": self.sentence_id, "text": self.text, "score": round(self.score, 4),
                 "why": ", ".join(self.reasons)}
 
+def _compile_triggers(triggers: Sequence[str]) -> List[CompiledTrigger]:
+    out: List[CompiledTrigger] = []
+    for entry in triggers:
+        parsed = parse_trigger_entry(entry)
+        if not parsed:
+            continue
+        phrase, weight = parsed
+        norm_p = _normalize_text(phrase)
+        if not norm_p:
+            continue
+        p_tokens = tokenize(norm_p)
+        raw_c = tuple(content_tokens(norm_p))
+        stem_c = tuple(_stem(t) for t in raw_c)
+        hyphen_norm = re.sub(r"[-_]", "", norm_p) if ("-" in norm_p or "_" in norm_p) else ""
+        if hyphen_norm and len(hyphen_norm) >= 4 and len(p_tokens) == 2 and all(len(t) <= 3 for t in p_tokens):
+            t_content = frozenset([hyphen_norm])
+        else:
+            base_set = set(stem_c) if stem_c else {_stem(t) for t in p_tokens}
+            if hyphen_norm and len(hyphen_norm) >= 6:
+                base_set.add(_stem(hyphen_norm))
+            t_content = frozenset(base_set)
+        pat = re.compile(rf"(?<![a-z0-9_]){re.escape(norm_p)}(?:s|es|'s)?(?![a-z0-9_])")
+        out.append(CompiledTrigger(
+            phrase=phrase,
+            norm_phrase=norm_p,
+            weight=weight,
+            pattern=pat,
+            raw_content=raw_c,
+            stem_content=stem_c,
+            t_content=t_content,
+            is_single_word=(len(p_tokens) == 1 and " " not in norm_p),
+            hyphen_norm=hyphen_norm,
+        ))
+    return out
+
 def format_hits(hits: Sequence[SearchHit]) -> str:
     if not hits:
         return ""
@@ -206,7 +501,6 @@ def format_hits(hits: Sequence[SearchHit]) -> str:
     for h in hits:
         lines.append(f"  [id={h.sentence_id}] {h.text}  (score={h.score:.2f})  why={'; '.join(h.reasons)}")
     return f"{len(hits)} relevant memor{'y' if len(hits)==1 else 'ies'}:\n" + "\n".join(lines)
-
 
 # ── store ───────────────────────────────────────────────────────────────────
 class MemoryStore:
@@ -284,6 +578,7 @@ class MemoryStore:
             is_current=int(row["is_current"] or 0),
             created_at=row["created_at"] or "", updated_at=row["updated_at"] or "",
             source=row["source"] or "",
+            compiled_triggers=_compile_triggers(triggers),
         )
 
     def _row(self, memory_id: int) -> Optional[sqlite3.Row]:
@@ -329,83 +624,91 @@ class MemoryStore:
     def _unmark_sent(self, memory_ids: Iterable[int]):
         self._sent_ids.difference_update(int(i) for i in memory_ids)
 
-    # ── scoring (v5.0 weighted triggers + self marker) ──────────────────────
+    # ── scoring (v5.1 weighted triggers + stem + synonym + typo) ────────────
     def _match_record_triggers(
         self,
         rec: MemoryRecord,
-        q_lower: str,
+        q_norm: str,
+        q_no_poss: str,
+        q_syn_text: str,
         q_content_set: set[str],
-        q_content_singular: set[str],
+        q_stemmed: set[str],
+        q_positions: Dict[str, List[int]],
+        q_long_tokens: List[str],
+        q_hyphen_norm: str,
         has_self: bool,
-    ) -> Tuple[float, List[Tuple[str, float]], List[str]]:
-        """
-        Return (total_points, kept_matches[(phrase, weight)], subsumed_phrases).
-        Matching rules:
-          1. Exact phrase boundary match (allows simple plural/possessive suffix on end).
-             Filler words are NOT stripped for phrase checks, so "what school" stays literal.
-          2. Token-subset fallback ONLY when trigger has >= 2 content tokens
-             (so multi-word concepts like "game save" still match "save my game").
-          3. Greedy subsumption prevents overlapping triggers from double-counting
-             (e.g. "which school:10" subsumes "school:7"; "game save:10" subsumes "game:2" & "save:2").
-          4. SELF_BONUS (+3) is added once if has_self AND max matched trigger weight >= SELF_MIN_TRIG (7).
-        """
-        raw_matches: List[Tuple[str, float, frozenset[str], bool]] = []
-        for entry in rec.triggers:
-            parsed = parse_trigger_entry(entry)
-            if not parsed:
-                continue
-            phrase, weight = parsed
-            if not phrase:
-                continue
-
-            phrase_tokens = tokenize(phrase)
-            t_content = frozenset(_singular(t) for t in content_tokens(phrase))
-            if not t_content:
-                # Fallback to raw tokens if trigger consists solely of filler words
-                t_content = frozenset(_singular(t) for t in phrase_tokens)
-
+        other_poss_phrases: str,
+    ) -> Tuple[float, List[Tuple[str, float]], List[str], bool]:
+        raw_matches: List[Tuple[str, float, frozenset[str], bool, bool]] = []
+        for ct in rec.compiled_triggers:
             matched = False
             exact = False
-
-            # 1. Exact literal phrase match (with optional plural/possessive on final word)
-            pattern = rf"(?<![a-z0-9]){re.escape(phrase)}(?:s|es|'s)?(?![a-z0-9])"
-            if re.search(pattern, q_lower):
+            eff_weight = ct.weight
+            # 1. Exact literal phrase match on normalized query (also handles internal "'s" like "logic's birthday")
+            if ct.pattern.search(q_norm) or (q_no_poss != q_norm and ct.pattern.search(q_no_poss)):
                 matched = True
                 exact = True
-            # 2. Content-token subset fallback ONLY when trigger has >= 2 real content tokens
-            # (never fall back to raw filler tokens, and never allow empty-set subset matches)
-            elif len(content_tokens(phrase)) >= 2:
-                raw_t = frozenset(content_tokens(phrase))
-                sing_t = frozenset(_singular(t) for t in raw_t)
-                if raw_t.issubset(q_content_set) or sing_t.issubset(q_content_singular):
+            matched_qt = ""
+            # 2. Hyphen/underscore collapsed match (e.g. pre-buffing vs prebuffing, wi-fi vs wifi)
+            if not matched and ct.hyphen_norm and len(ct.hyphen_norm) >= 4:
+                if re.search(rf"(?<![a-z0-9_]){re.escape(ct.hyphen_norm)}(?:s|es|'s)?(?![a-z0-9_])", q_hyphen_norm):
                     matched = True
-
+                    exact = True
+            # 3. Single-word stem match (e.g. dusty->dust, lifted->lift, casually->casual)
+            if not matched and ct.is_single_word and ct.stem_content:
+                st = ct.stem_content[0]
+                if st in q_stemmed:
+                    matched = True
+                # 4. Single-word typo tolerance (edit distance 1, len >= 5, matching digits so IDs/models stay safe)
+                elif _is_fuzzy_token_ok(ct.norm_phrase):
+                    for qt in q_long_tokens:
+                        qst = _stem(qt)
+                        if _fuzzy_match_1(ct.norm_phrase, qt) or _fuzzy_match_1(st, qst):
+                            matched = True
+                            matched_qt = qt
+                            break
+            # 5. Synonym-expanded phrase match (e.g. "graphics chip" -> "gpu")
+            if not matched and ct.pattern.search(q_syn_text):
+                matched = True
+            # 6. Windowed content-token subset fallback for multi-word triggers (>= 2 tokens)
+            if not matched and len(ct.raw_content) >= 2:
+                max_span = len(ct.raw_content) + 3
+                if _tokens_within_window(ct.stem_content, q_positions, max_span, q_long_tokens):
+                    matched = True
+                    eff_weight = ct.weight * 0.85
             if matched:
-                raw_matches.append((phrase, weight, t_content, exact))
+                blocked_self = False
+                if other_poss_phrases:
+                    poss_set = set(other_poss_phrases.split())
+                    if (ct.norm_phrase in poss_set
+                        or (matched_qt and matched_qt in poss_set)
+                        or any(tok in poss_set for tok in ct.t_content)):
+                        blocked_self = True
+                raw_matches.append((ct.phrase, eff_weight, ct.t_content, exact, blocked_self))
 
         if not raw_matches:
-            return 0.0, [], []
+            return 0.0, [], [], False
 
-        # Deduplicate/subsume overlapping triggers: highest weight, then most content tokens, then exact phrase
         raw_matches.sort(key=lambda m: (m[1], len(m[2]), 1 if m[3] else 0, len(m[0])), reverse=True)
-
         kept: List[Tuple[str, float]] = []
         subsumed: List[str] = []
         covered_tokens: set[str] = set()
         total = 0.0
-
-        for phrase, weight, t_content, _exact in raw_matches:
+        any_self_allowed = False
+        for phrase, weight, t_content, _exact, blocked_self in raw_matches:
             if t_content and t_content.issubset(covered_tokens):
                 subsumed.append(phrase)
                 continue
             kept.append((phrase, weight))
             total += weight
             covered_tokens.update(t_content)
+            if not blocked_self and weight >= SELF_MIN_TRIG:
+                any_self_allowed = True
 
-        if has_self and kept and max(w for _, w in kept) >= SELF_MIN_TRIG:
+        self_applied = bool(has_self and kept and any_self_allowed)
+        if self_applied:
             total += SELF_BONUS
-
-        return total, kept, subsumed
+        return total, kept, subsumed, self_applied
 
     def _score_prompt(self, prompt: str) -> Tuple[List[SearchHit], Dict[str, Any]]:
         records = self._all_records()
@@ -414,56 +717,62 @@ class MemoryStore:
             "gate": "open", "query_tokens": [], "self_marker": False,
             "threshold": THRESHOLD, "hits": [],
         }
-
         q = prompt.strip()
         if not q:
             diag["gate"] = "empty_prompt"
             return [], diag
-
         if len(records) == 0:
             diag["gate"] = "empty_memory"
             return [], diag
-
-        # meta query — return all user-scoped memories
         if is_meta_query(q):
             diag["gate"] = "meta_query"
             hits = [SearchHit(r.id, r.text, r.slots, r.state_key, 1.0, ["meta_query"])
                     for r in records if is_user_scoped_memory(r.text)]
             diag["hits"] = [h.as_dict() for h in hits]
             return hits, diag
-
-        # gate check
         gated = gate_reason(q)
         if gated:
             diag["gate"] = gated
             return [], diag
 
-        q_lower = q.lower()
-        q_tokens = content_tokens(q)
-        q_content_set = set(q_tokens)
-        q_content_singular = {_singular(t) for t in q_tokens}
-        has_self = bool(SELF_MARKER.search(q))
-        diag["query_tokens"] = q_tokens
-        diag["self_marker"] = has_self
-
+        q_norm = _normalize_text(q)
+        q_all_tokens = tokenize(q)
+        q_tokens = [t for t in q_all_tokens if t not in FILLER_WORDS and len(t) > 1]
         if not q_tokens:
             diag["gate"] = "no_content_tokens"
             return [], diag
 
+        q_no_poss = re.sub(r"'s\b", "", q_norm)
+        q_syn_text, q_content_set, q_stemmed, q_positions = _expand_query_terms(q_norm, q_all_tokens)
+        q_long_tokens = [t for t in q_tokens if _is_fuzzy_token_ok(t)]
+        q_hyphen_norm = re.sub(r"[-_]", "", q_norm)
+
+        # Strip polite request idioms ("help me", "tell me") before checking SELF_MARKER.
+        q_self_check = REQUEST_ME_RE.sub(" ", q)
+        has_self = bool(SELF_MARKER.search(q_self_check))
+
+        # Collect noun tokens right after a third-party possessive ("brother's birthday").
+        other_poss_tokens: set[str] = set()
+        for m in OTHER_POSS_RE.finditer(q_norm):
+            for tok in tokenize(m.group(1)):
+                other_poss_tokens.add(tok)
+                other_poss_tokens.add(_stem(tok))
+        other_poss_phrases = " ".join(sorted(other_poss_tokens))
+
+        diag["query_tokens"] = q_tokens
+        diag["self_marker"] = has_self
+
         scored: List[SearchHit] = []
         near_misses: List[Dict[str, Any]] = []
-
         for rec in records:
-            if not rec.triggers:
-                # Fallback for triggerless memories: match content tokens against text
-                mem_tokens = set(content_tokens(rec.text))
+            if not rec.compiled_triggers:
+                mem_tokens = {_stem(t) for t in content_tokens(rec.text)}
                 if not mem_tokens:
                     continue
-                overlap = q_content_set & mem_tokens
+                overlap = q_stemmed & mem_tokens
                 if not overlap:
                     continue
-                overlap_count = len(overlap)
-                points = 4.0 if overlap_count == 1 else 7.0 if overlap_count == 2 else 10.0
+                points = 4.0 if len(overlap) == 1 else 7.0 if len(overlap) == 2 else 10.0
                 if has_self:
                     points += SELF_BONUS
                 if points >= THRESHOLD:
@@ -474,21 +783,19 @@ class MemoryStore:
                     scored.append(SearchHit(rec.id, rec.text, rec.slots, rec.state_key, score, [why]))
                 continue
 
-            total, kept, subsumed = self._match_record_triggers(
-                rec, q_lower, q_content_set, q_content_singular, has_self
+            total, kept, subsumed, self_applied = self._match_record_triggers(
+                rec, q_norm, q_no_poss, q_syn_text, q_content_set, q_stemmed,
+                q_positions, q_long_tokens, q_hyphen_norm, has_self, other_poss_phrases
             )
             if not kept:
                 continue
-
             trig_desc = ",".join(f"{p}:{w:g}" for p, w in kept)
-            if has_self and max(w for _, w in kept) >= SELF_MIN_TRIG:
+            if self_applied:
                 trig_desc += f"+self({SELF_BONUS:g})"
-
             if total >= THRESHOLD:
-                score = total / THRESHOLD
                 scored.append(SearchHit(
                     rec.id, rec.text, rec.slots, rec.state_key,
-                    score, [f"triggers:{trig_desc}"]
+                    total / THRESHOLD, [f"triggers:{trig_desc}"]
                 ))
             else:
                 near_misses.append({
@@ -508,24 +815,19 @@ class MemoryStore:
                       include_sent: bool = False,
                       mark_sent: bool = True) -> Tuple[List[SearchHit], int]:
         hits, diag = self._score_prompt(prompt)
-
         hidden = 0
         if self.sent_dedup_enabled and not include_sent and self._sent_ids:
             before_len = len(hits)
             hits = [h for h in hits if h.sentence_id not in self._sent_ids]
             hidden = before_len - len(hits)
-
         if not hits:
             return [], hidden
-
         if limit is not None:
             hits = hits[:max(0, int(limit))]
         elif diag.get("gate") != "meta_query":
             hits = hits[:MAX_HITS]
-
         if mark_sent and hits:
             self.mark_sent(h.sentence_id for h in hits)
-
         return hits, hidden
 
     def retrieve(self, prompt: str, limit: Optional[int] = None, *,
@@ -564,16 +866,13 @@ class MemoryStore:
                 chunks.extend(split_into_sentences(str(item)))
         else:
             chunks = split_into_sentences(str(text or ""))
-
         if not chunks:
             return {"ok": False, "action": "empty", "error": "nothing to save",
                     "saved": [], "updated": [], "count": 0}
-
         saved = []
         for sentence in chunks:
             rec = self._insert(sentence, slots, triggers, source)
             saved.append(rec)
-
         self._conn.commit()
         return {
             "ok": True, "action": "save", "saved": saved,
@@ -593,18 +892,19 @@ class MemoryStore:
             if not row:
                 return {"ok": False, "error": f"memory {memory_id} not found"}
             targets = [row]
-        elif match:
+        elif isinstance(match, str) and match.strip():
+            cleaned = match.strip()
+            escaped = cleaned.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             rows = self._conn.execute(
-                "SELECT * FROM sentences WHERE text LIKE ?", (f"%{match}%",)).fetchall()
+                "SELECT * FROM sentences WHERE text LIKE ? ESCAPE '\\'", (f"%{escaped}%",)).fetchall()
             if not rows:
-                return {"ok": False, "error": f"no memory matching '{match}'"}
+                return {"ok": False, "error": f"no memory matching '{cleaned}'"}
             if len(rows) > 1 and not all_matches:
                 return {"ok": False, "error": "multiple matches, specify id or use all_matches=True",
                         "candidates": [{"id": r["id"], "text": r["text"]} for r in rows]}
             targets = rows
         else:
             return {"ok": False, "error": "provide memory_id or match"}
-
         updated = []
         for row in targets:
             before = self._snapshot(row["id"])
@@ -621,7 +921,6 @@ class MemoryStore:
             after = self._snapshot(row["id"])
             self._log(row["id"], "update", before, after, reason)
             updated.append({"id": row["id"], "before": before, "after": after})
-
         self._conn.commit()
         self._invalidate()
         if text or slots is not None or triggers is not None:
@@ -632,8 +931,9 @@ class MemoryStore:
     def delete(self, target: Any, *, mode: str = "auto") -> Dict[str, Any]:
         if target is None:
             return {"ok": False, "error": "no target specified"}
-
-        if isinstance(target, int) or (isinstance(target, str) and target.isdigit()):
+        if isinstance(target, bool):
+            return {"ok": False, "error": "invalid target type"}
+        if isinstance(target, int) or (isinstance(target, str) and target.strip().isdigit()):
             mid = int(target)
             before = self._snapshot(mid)
             if not before:
@@ -644,12 +944,15 @@ class MemoryStore:
             self._invalidate()
             self._unmark_sent([mid])
             return {"ok": True, "action": "delete", "deleted": [before]}
-
         if isinstance(target, str):
+            cleaned = target.strip()
+            if not cleaned:
+                return {"ok": False, "error": "empty target not allowed"}
+            escaped = cleaned.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             rows = self._conn.execute(
-                "SELECT * FROM sentences WHERE text LIKE ?", (f"%{target}%",)).fetchall()
+                "SELECT * FROM sentences WHERE text LIKE ? ESCAPE '\\'", (f"%{escaped}%",)).fetchall()
             if not rows:
-                return {"ok": False, "error": f"no memory matching '{target}'"}
+                return {"ok": False, "error": f"no memory matching '{cleaned}'"}
             deleted = []
             for row in rows:
                 before = self._record_from_row(row).to_dict()
@@ -660,7 +963,6 @@ class MemoryStore:
             self._invalidate()
             self._unmark_sent(d["id"] for d in deleted)
             return {"ok": True, "action": "delete", "deleted": deleted, "count": len(deleted)}
-
         return {"ok": False, "error": "invalid target type"}
 
     # ── list / get / find ───────────────────────────────────────────────────
@@ -749,7 +1051,6 @@ class MemoryStore:
     def update_from_prompt(self, prompt: str, *, source: str = "prompt") -> Dict[str, Any]:
         return {"ok": True, "action": "update_from_prompt", "note": "deprecated in v5"}
 
-
 # ── tool handlers ───────────────────────────────────────────────────────────
 def _h_save(store: MemoryStore, a: Dict[str, Any]) -> Dict[str, Any]:
     return store.save(a.get("text", ""), slots=a.get("slots"),
@@ -806,7 +1107,6 @@ def _h_clear(store: MemoryStore, a: Dict[str, Any]) -> Dict[str, Any]:
 
 def _h_reset_sent(store: MemoryStore, a: Dict[str, Any]) -> Dict[str, Any]:
     return store.reset_sent()
-
 
 TOOL_HANDLERS = {
     "memory_save": _h_save,
@@ -871,13 +1171,11 @@ def call_tool(name: str, arguments: Any = None, *, store: Optional[MemoryStore] 
     except Exception as exc:
         return {"ok": False, "tool": name, "error": f"{type(exc).__name__}: {exc}"}
 
-
 # ── CLI ─────────────────────────────────────────────────────────────────────
 def main(argv: Optional[List[str]] = None):
     args = argv if argv is not None else sys.argv[1:]
-
     if not args:
-        print("memory_system v5.0 (weighted triggers, interactive mode)")
+        print("memory_system v5.1 (weighted triggers, interactive mode)")
         print("Type a message to retrieve memories.")
         print("Commands:")
         print("  /reset, /reset_sent -> reset sent memories tracking")
@@ -912,7 +1210,6 @@ def main(argv: Optional[List[str]] = None):
                 store.clear()
                 print("  [All memories cleared]")
                 continue
-
             hits, hidden = store.retrieve_hits(user_msg, include_sent=False, mark_sent=True)
             rendered = format_hits(hits)
             if not rendered:
@@ -924,14 +1221,12 @@ def main(argv: Optional[List[str]] = None):
                 print(rendered)
                 print()
         return 0
-
     cmd = args[0].lower().replace("-", "_")
     rest = args[1:]
     store = _default_store()
-
     if cmd == "save" and rest:
         text = rest[0]
-        triggers = rest[1].split(",") if len(rest) > 1 else None
+        triggers = _split_trigger_csv(rest[1]) if len(rest) > 1 else None
         r = store.save(text, triggers=triggers, source="cli")
         print(json.dumps(r, indent=2))
     elif cmd == "retrieve" and rest:
@@ -963,7 +1258,6 @@ def main(argv: Optional[List[str]] = None):
         print(f"Unknown command or missing args: {cmd}")
         return 1
     return 0
-
 
 if __name__ == "__main__":
     sys.exit(main())

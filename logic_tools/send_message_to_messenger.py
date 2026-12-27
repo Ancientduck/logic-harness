@@ -7,6 +7,9 @@ import re
 from selenium.webdriver.common.action_chains import ActionChains
 import time
 import shutil
+import subprocess
+import tempfile
+import threading
 from pathlib import Path
 
 from selenium import webdriver
@@ -398,29 +401,101 @@ def clean_display_name(text):
                   "", text.strip(), flags=re.I).strip()
 
 
+def get_thread_identity(driver):
+    """Single JS call extracting live thread identity + composer readiness."""
+    try:
+        raw = driver.execute_script("""
+            const tb = document.querySelector("div[role='textbox']");
+            const tbAria = tb ? (tb.getAttribute('aria-label') || '') : '';
+            const h2El = document.querySelector("div[role='main'] h2");
+            const h2Text = h2El ? (h2El.innerText || '').trim() : '';
+            const gridEl = document.querySelector("[aria-label^='Messages in conversation with ']");
+            const gridAria = gridEl ? (gridEl.getAttribute('aria-label') || '') : '';
+            let writeTo = '';
+            if (/^Write to\b/i.test(tbAria)) {
+                writeTo = tbAria;
+            } else {
+                const wt = document.querySelector("[aria-label^='Write to']");
+                if (wt) writeTo = wt.getAttribute('aria-label') || '';
+            }
+            return {
+                url: location.href || '',
+                title: document.title || '',
+                has_tb: !!tb,
+                tb_aria: tbAria,
+                write_to: writeTo,
+                header: h2Text,
+                grid_aria: gridAria
+            };
+        """) or {}
+    except Exception:
+        return {
+            "url": "", "title": "", "has_tb": False,
+            "composer_name": "", "is_self_composer": False,
+            "header": "", "grid_name": "", "candidates": []
+        }
+
+    write_to = (raw.get("write_to") or "").strip()
+    tb_aria = (raw.get("tb_aria") or "").strip()
+    composer_name = ""
+    is_self_composer = False
+
+    if write_to:
+        stripped = re.sub(r"^Write to\s*", "", write_to, flags=re.I).strip()
+        if stripped and stripped.lower() not in ("actions", "message", "send"):
+            composer_name = stripped
+        else:
+            is_self_composer = True
+    elif tb_aria.lower() in ("write a message", "message"):
+        is_self_composer = True
+
+    header = clean_display_name(raw.get("header") or "")
+    if header.lower() in ("chats", "active now", "contacts", "search results", "marketplace"):
+        header = ""
+
+    grid_raw = (raw.get("grid_aria") or "").strip()
+    grid_name = re.sub(r"^Messages in conversation with\s*", "", grid_raw, flags=re.I).strip()
+
+    raw_title = raw.get("title") or ""
+    clean_title = re.sub(r"^\(\d+\)\s*", "", raw_title)
+    clean_title = re.sub(r"\s*\|\s*Messenger.*$", "", clean_title, flags=re.I).strip()
+    title = "" if clean_title.lower() in ("", "messenger", "chats") else clean_title
+
+    # Strongest identity signals first; title is fallback only
+    candidates = []
+    if composer_name and not is_generic_name(composer_name):
+        candidates.append(("composer", composer_name))
+    if grid_name and not is_generic_name(grid_name):
+        candidates.append(("grid", grid_name))
+    if header and not is_generic_name(header):
+        candidates.append(("header", header))
+    if title and not is_generic_name(title):
+        candidates.append(("title", title))
+
+    return {
+        "url": raw.get("url") or "",
+        "title": title,
+        "has_tb": bool(raw.get("has_tb")),
+        "composer_name": composer_name,
+        "is_self_composer": is_self_composer,
+        "header": header,
+        "grid_name": grid_name,
+        "candidates": candidates,
+    }
+
+
 def get_composer_state(driver):
     """Returns (state, name):
         ('named', 'Real Name')  composer has 'Write to <Name>'
-        ('self', '')            composer has bare 'Write to ' (self-chat)
+        ('self', '')            composer has bare 'Write to ' or 'Write a message'
         ('missing', '')         composer element not present yet
     """
-    try:
-        result = driver.execute_script("""
-            let all = document.querySelectorAll('[aria-label]');
-            for (let i = 0; i < all.length; i++) {
-                let a = all[i].getAttribute('aria-label');
-                if (a && a.startsWith('Write to')) return a;
-            }
-            return null;
-        """)
-        if result is None:
-            return ('missing', '')
-        stripped = re.sub(r"^Write to\s*", "", result, flags=re.I).strip()
-        if not stripped or stripped.lower() in ("actions", "message", "send"):
-            return ('self', '')
-        return ('named', stripped)
-    except Exception:
-        return ('missing', '')
+    info = get_thread_identity(driver)
+    if info["composer_name"]:
+        return ('named', info["composer_name"])
+    if info["is_self_composer"]:
+        return ('self', '')
+    return ('missing', '')
 
 
 def get_composer_recipient_name(driver):
@@ -444,11 +519,36 @@ def _matches_any(name, aliases, real_search_name):
     if not name:
         return False
     n = name.lower()
-    if any(a in n or n in a for a in aliases):
+    if any(a and (a in n or n in a) for a in aliases):
         return True
     if real_search_name and (real_search_name.lower() in n or n in real_search_name.lower()):
         return True
     return False
+
+
+def _verify_identity(info, aliases, real_search_name, expected_thread_id="", require_tb=False):
+    """Strict verification against live DOM identity.
+    Never accepts a mismatched composer/header/grid name.
+    Returns (matched_name, source) or ('', 'none').
+    """
+    if require_tb and not info["has_tb"]:
+        return '', 'none'
+    if expected_thread_id and expected_thread_id not in (info["url"] or ""):
+        return '', 'none'
+
+    # If a named composer is mounted for someone else, hard-reject immediately
+    if info["composer_name"] and not _matches_any(info["composer_name"], aliases, real_search_name):
+        return '', 'none'
+    # If grid/header is mounted for someone else, hard-reject immediately
+    if info["grid_name"] and not _matches_any(info["grid_name"], aliases, real_search_name):
+        return '', 'none'
+    if info["header"] and not _matches_any(info["header"], aliases, real_search_name):
+        return '', 'none'
+
+    for src, candidate in info["candidates"]:
+        if _matches_any(candidate, aliases, real_search_name):
+            return candidate, src
+    return '', 'none'
 
 
 def _is_distinct_alias(alias, recipient_name):
@@ -463,57 +563,40 @@ def _is_distinct_alias(alias, recipient_name):
     return True
 
 
-def get_current_recipient(driver, aliases, real_search_name, prev_composer="", known_label="", timeout=6):
-    """Full verification flow. Polls for:
-      - 'named' composer matching aliases, OR
-      - 'named' composer changed from prev_composer, OR
-      - 'self' composer (self-chat) with title matching aliases.
+def get_current_recipient(driver, aliases, real_search_name, prev_composer="", known_label="", timeout=6,
+                          expected_thread_id="", require_tb=False):
+    """Strict polling verification using single-JS thread identity.
+    Checks composer ('Write to'), message grid aria-label, main h2 header, and title.
+    Never blindly accepts a different person's thread even if composer changed.
     """
     def _poll(d):
-        state, name = get_composer_state(d)
-
-        if state == 'named':
-            if _matches_any(name, aliases, real_search_name):
-                return ('composer', name)
-            if name.lower() != (prev_composer or "").lower():
-                return ('composer', name)
-            return None
-
-        if state == 'self':
-            title = get_window_title_name(d)
-            if title and _matches_any(title, aliases, real_search_name):
-                return ('self', title)
-            return None
-
+        info = get_thread_identity(d)
+        name, src = _verify_identity(
+            info, aliases, real_search_name,
+            expected_thread_id=expected_thread_id,
+            require_tb=require_tb
+        )
+        if name:
+            # Avoid matching stale previous thread before click transition completes
+            if prev_composer and src == 'composer' and name.lower() == prev_composer.lower() and not _matches_any(prev_composer, aliases, real_search_name):
+                return None
+            return (src, name)
         return None
 
     try:
         src, name = WebDriverWait(driver, timeout, poll_frequency=0.05,
                                   ignored_exceptions=(StaleElementReferenceException,)).until(_poll)
-        if src == 'self':
-            return name, 'title'
         return name, src
     except Exception:
         pass
 
-    title = get_window_title_name(driver)
-    if title and _matches_any(title, aliases, real_search_name):
-        return title, 'title'
-
-    if known_label:
-        return known_label, 'label'
     return '', 'none'
 
 
 def check_current_thread(driver, aliases, real_search_name):
-    state, name = get_composer_state(driver)
-    if state == 'named' and not is_generic_name(name) and _matches_any(name, aliases, real_search_name):
-        return name
-    title = get_window_title_name(driver)
-    if title and not is_generic_name(title) and _matches_any(title, aliases, real_search_name):
-        return title
-    return ""
-
+    info = get_thread_identity(driver)
+    name, _ = _verify_identity(info, aliases, real_search_name, require_tb=False)
+    return name
 
 def learn_and_cache(driver, aliases, recipient_name):
     if not recipient_name:
@@ -629,6 +712,101 @@ def try_select_from_sidebar(driver, aliases):
 
 
 # ============================================================
+#  VOICE MESSAGE SYNTHESIS (lazy-loaded, matches logic_voice)
+# ============================================================
+VOICE_MODEL = str(Path(__file__).resolve().parent.parent / "logic_voices" / "spencer")
+VOICE_NAME = "Spencer"
+VOICE_QUANT = "q8"
+VOICE_SAMPLE_RATE = 24000
+_TTS_ENGINE = None
+
+def _get_tts_engine():
+    global _TTS_ENGINE
+    if _TTS_ENGINE is None:
+        os.environ.setdefault("OMP_NUM_THREADS", "2")
+        os.environ.setdefault("MKL_NUM_THREADS", "2")
+        os.environ.setdefault("OPENBLAS_NUM_THREADS", "2")
+        import ptts
+        ptts.set_num_threads(1)
+        _TTS_ENGINE = ptts.TTS(VOICE_MODEL, lang="en", quant=VOICE_QUANT, voice_catalog=VOICE_MODEL)
+    return _TTS_ENGINE
+
+def _sanitize_for_tts(text):
+    if not text:
+        return ""
+    text = re.sub(r'[*_`#~]+', '', text)
+    def _clean_url(match):
+        url = match.group(0)
+        m = re.match(r'(?:https?://)?(?:www\.)?([^/\s:?#]+)', url, re.IGNORECASE)
+        return m.group(1) if m else ""
+    text = re.sub(r'https?://\S+|www\.\S+', _clean_url, text, flags=re.IGNORECASE)
+    def _clean_path(match):
+        p = match.group(0).rstrip('\\/.,;:')
+        parts = [seg for seg in re.split(r'[\\/]+', p) if seg]
+        if not parts:
+            return ""
+        return parts[-1].replace('_', ' ')
+    text = re.sub(r"""[A-Za-z]:\\[^\s"'<>|]*""", _clean_path, text)
+    text = re.sub(r'(?<![A-Za-z0-9:])/(?:[A-Za-z0-9._-]+/)+[A-Za-z0-9._-]+', _clean_path, text)
+    text = re.sub(r'[^\x20-\x7E\n]', ' ', text)
+    text = text.replace('_', ' ')
+    text = re.sub(r'[ \t]+', ' ', text)
+    text = re.sub(r'\s+([.,!?;:])', r'\1', text)
+    text = re.sub(r'\n{3,}', '\n\n', text)
+    return text.strip()
+
+def _generate_voice_mp3(text):
+    clean_text = _sanitize_for_tts(text)
+    if not clean_text:
+        return None
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        print("[ERROR] ffmpeg not found in PATH; cannot encode voice mp3.")
+        return None
+    import numpy as np
+    engine = _get_tts_engine()
+    chunks = []
+    for chunk in engine.stream(clean_text, voice=VOICE_NAME):
+        arr = np.asarray(chunk, dtype=np.float32)
+        if arr.size > 0:
+            chunks.append(arr)
+    if not chunks:
+        print("[ERROR] TTS produced no audio.")
+        return None
+    pcm_bytes = np.concatenate(chunks).tobytes()
+    fd, tmp_path = tempfile.mkstemp(prefix="logic_voice_", suffix=".mp3")
+    os.close(fd)
+    try:
+        proc = subprocess.run(
+            [
+                ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "f32le", "-ar", str(VOICE_SAMPLE_RATE), "-ac", "1", "-i", "pipe:0",
+                "-codec:a", "libmp3lame", "-q:a", "4", tmp_path,
+            ],
+            input=pcm_bytes,
+            capture_output=True,
+        )
+        if proc.returncode != 0 or not os.path.exists(tmp_path) or os.path.getsize(tmp_path) == 0:
+            err = proc.stderr.decode("utf-8", errors="replace").strip()
+            print(f"[ERROR] ffmpeg encoding failed: {err}")
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+            return None
+        return tmp_path
+    except Exception as e:
+        print(f"[ERROR] Voice mp3 generation failed: {e}")
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        return None
+
+def _is_voice_marker(item):
+    return isinstance(item, str) and item.strip().lower() == "voice"
+
+# ============================================================
 #  TYPING
 # ============================================================
 def type_message(driver, textbox, text):
@@ -673,48 +851,8 @@ def send_message(name='', msg='', file_path=''):
     _dbg("ENTER", name=name, msg=msg, file=file_path)
     real_search_name, aliases = resolve_identifiers(name)
     _dbg("RESOLVED", real=real_search_name, aliases=aliases)
-    driver = get_driver()
-    _dbg("DRIVER_OK", url=driver.current_url)
 
-    tab_found = find_messenger_tab(driver)
-    current_u = driver.current_url if tab_found else ""
-    if not tab_found:
-        _dbg("NO_TAB", handles=len(driver.window_handles))
-        driver.get("https://www.messenger.com")
-        _dbg("NAVIGATED", url=driver.current_url)
-    elif current_u.rstrip("/") in ("https://www.messenger.com/t", "https://messenger.com/t"):
-        _dbg("EMPTY_T_URL", url=current_u)
-        # Messenger is at the empty thread placeholder.
-        # Check if we have a cached target URL for this contact; if so, jump directly.
-        cached_urls = load_inbox_urls()
-        target_jump = cached_urls.get(real_search_name.lower())
-        if not target_jump:
-            for alias in aliases:
-                if alias in cached_urls:
-                    target_jump = cached_urls[alias]
-                    break
-        if target_jump and "/t/" in target_jump:
-            _dbg("EMPTY_T_DIRECT_JUMP", url=target_jump)
-            driver.get(target_jump)
-        else:
-            try:
-                WebDriverWait(driver, 2, poll_frequency=0.1).until(
-                    lambda d: d.find_elements(By.CSS_SELECTOR, "div[role='navigation']")
-                )
-                _dbg("EMPTY_T_BYPASS_RELOAD")
-            except Exception:
-                driver.get("https://www.messenger.com")
-                _dbg("NAVIGATED_ROOT", url=driver.current_url)
-
-    try:
-        wait = wait_for_messenger_ready(driver)
-    except Exception as e:
-        print(e)
-        _dbg("READY_FAIL", err=repr(e)); return
-    _dbg("READY_OK")
-
-    matched = check_current_thread(driver, aliases, real_search_name)
-
+    msg = msg.replace("\n", "\n")
     cached_urls = load_inbox_urls()
     target_url = cached_urls.get(real_search_name.lower())
     if not target_url:
@@ -722,147 +860,289 @@ def send_message(name='', msg='', file_path=''):
             if alias in cached_urls:
                 target_url = cached_urls[alias]
                 break
-    _dbg("CACHE", matched=matched, target_url=target_url)
+    target_thread_id = (
+        target_url.rstrip("/").split("/")[-1]
+        if (target_url and "/t/" in target_url)
+        else ""
+    )
 
-    # --- attempt 0: cached URL → TRUSTED fast path (no verification) ---
-    if not matched and target_url and "/t/" in target_url:
-        thread_id = target_url.rstrip("/").split("/")[-1]
-        clicked = False
-        if thread_id in driver.current_url:
-            clicked = True
-        elif try_select_by_target_url(driver, target_url):
-            clicked = True
+    # Parse file_path early so voice synthesis runs in parallel with browser launch/load
+    files = []
+    has_voice_request = False
+    if file_path:
+        files = [file_path] if isinstance(file_path, str) else list(file_path)
+        has_voice_request = any(_is_voice_marker(f) for f in files)
 
-        if clicked:
-            url_ok = wait_for_thread_url(driver, thread_id, timeout=6)
-            composer_ok = wait_for_composer_mounted(driver, timeout=6) if url_ok else False
-            _dbg("ATT0", thread_id=thread_id, clicked=clicked, url_ok=url_ok, composer_ok=composer_ok)
-            if url_ok and composer_ok:
-                matched = real_search_name
+    voice_result = {"path": None, "done": False}
+    voice_thread = None
+    if has_voice_request:
+        spoken = msg.replace(SIGNATURE, "").strip()
+        if not spoken:
+            print("[WARN] Voice requested with empty message text; skipping TTS.")
+            voice_result["done"] = True
+        else:
+            def _bg_voice():
+                try:
+                    _dbg("VOICE_GEN_START", chars=len(spoken))
+                    voice_result["path"] = _generate_voice_mp3(spoken)
+                    if voice_result["path"]:
+                        _dbg("VOICE_GEN_OK", path=voice_result["path"], size=os.path.getsize(voice_result["path"]))
+                finally:
+                    voice_result["done"] = True
 
-    # --- attempt 1: sidebar text match ---
-    if not matched:
-        prev_composer = get_composer_recipient_name(driver)
-        label = try_select_from_sidebar(driver, aliases)
-        _dbg("ATT1", label=label, prev_composer=prev_composer)
-        if label:
-            matched, _ = get_current_recipient(
+            voice_thread = threading.Thread(target=_bg_voice, daemon=True)
+            voice_thread.start()
+
+    temp_files = []
+    valid_files = []
+    has_voice = False
+    has_other_files = False
+    try:
+        driver = get_driver()
+        _dbg("DRIVER_OK", url=driver.current_url)
+
+        tab_found = find_messenger_tab(driver)
+        current_u = driver.current_url if tab_found else ""
+        jumped_directly = False
+
+        if not tab_found:
+            _dbg("NO_TAB", handles=len(driver.window_handles))
+            if target_url and target_thread_id:
+                _dbg("COLD_DIRECT_JUMP", url=target_url)
+                driver.get(target_url)
+                jumped_directly = True
+            else:
+                driver.get("https://www.messenger.com")
+                _dbg("NAVIGATED", url=driver.current_url)
+        elif current_u.rstrip("/") in ("https://www.messenger.com/t", "https://messenger.com/t"):
+            _dbg("EMPTY_T_URL", url=current_u)
+            if target_url and target_thread_id:
+                _dbg("EMPTY_T_DIRECT_JUMP", url=target_url)
+                driver.get(target_url)
+                jumped_directly = True
+            else:
+                try:
+                    WebDriverWait(driver, 2, poll_frequency=0.1).until(
+                        lambda d: d.find_elements(By.CSS_SELECTOR, "div[role='navigation']")
+                    )
+                    _dbg("EMPTY_T_BYPASS_RELOAD")
+                except Exception:
+                    driver.get("https://www.messenger.com")
+                    _dbg("NAVIGATED_ROOT", url=driver.current_url)
+
+        matched = ""
+        matched_src = ""
+        wait = WebDriverWait(driver, 30, poll_frequency=0.1,
+                             ignored_exceptions=(StaleElementReferenceException,))
+
+        # --- attempt 0a: cold/empty direct jump → STRICT verification (URL id + header/grid/composer + textbox) ---
+        if jumped_directly and target_thread_id:
+            matched, matched_src = get_current_recipient(
                 driver, aliases, real_search_name,
-                prev_composer=prev_composer, known_label=label, timeout=6)
+                timeout=8, expected_thread_id=target_thread_id, require_tb=True
+            )
+            _dbg("DIRECT_JUMP_VERIF", matched=matched, src=matched_src, url=driver.current_url)
             if matched:
                 learn_and_cache(driver, aliases, matched)
+            else:
+                print(f"[WARN] Direct jump to cached URL failed verification for '{name}'. Falling back to Messenger search/sidebar.")
+                driver.get("https://www.messenger.com")
 
-    # --- attempt 2: cold full reload ---
-    if (not matched and target_url and "/t/" in target_url
-            and driver.current_url.rstrip("/") != target_url.rstrip("/")):
-        _dbg("ATT2", target_url=target_url)
-        driver.get(target_url)
-        wait = wait_for_messenger_ready(driver)
-        matched, _ = get_current_recipient(driver, aliases, real_search_name, timeout=8)
-        _dbg("ATT2_RESULT", matched=matched)
-        if matched:
-            learn_and_cache(driver, aliases, matched)
+        # --- already on correct thread (warm browser) ---
+        if not matched and not jumped_directly:
+            matched = check_current_thread(driver, aliases, real_search_name)
+            if matched:
+                matched_src = "already_open"
 
-    # --- attempt 3: search bar ---
-    if not matched:
-        try:
-            search = wait.until(EC.element_to_be_clickable(
-                (By.CSS_SELECTOR,
-                 "input[placeholder='Search Messenger'], input[aria-label='Search Messenger']")))
-            search.click()
-            search.send_keys(Keys.CONTROL, "a")
-            search.send_keys(Keys.BACKSPACE)
-            search.send_keys(real_search_name)
-            _dbg("ATT3_SEARCH_TYPED", q=real_search_name)
-
-            wait_search = WebDriverWait(driver, 8, poll_frequency=0.05,
-                                        ignored_exceptions=(StaleElementReferenceException,))
-            contact = wait_search.until(EC.element_to_be_clickable(
-                (By.XPATH,
-                 "//li[@role='option' and not(contains(@aria-label, 'Search messages'))]")))
-
-            label = contact.get_attribute("aria-label") or contact.text
-            _dbg("ATT3_CONTACT", label=label)
-            clean = clean_display_name(label).lower()
-            if clean and clean not in aliases:
-                aliases.append(clean)
-
-            prev_composer = get_composer_recipient_name(driver)
+        # If not matched yet, wait for Messenger shell before sidebar/search fallbacks
+        if not matched:
             try:
-                contact.click()
-            except Exception:
-                driver.execute_script("arguments[0].click();", contact)
+                wait = wait_for_messenger_ready(driver)
+            except Exception as e:
+                print(e)
+                _dbg("READY_FAIL", err=repr(e))
+                return
+            _dbg("READY_OK")
 
-            matched, _ = get_current_recipient(
+        # --- attempt 0b: cached URL link in sidebar (if already mounted) → STRICT verification ---
+        if not matched and target_url and target_thread_id:
+            clicked = (target_thread_id in driver.current_url) or try_select_by_target_url(driver, target_url)
+            if clicked:
+                matched, matched_src = get_current_recipient(
+                    driver, aliases, real_search_name,
+                    timeout=6, expected_thread_id=target_thread_id, require_tb=True
+                )
+                _dbg("ATT0B", thread_id=target_thread_id, clicked=clicked, matched=matched, src=matched_src)
+                if matched:
+                    learn_and_cache(driver, aliases, matched)
+
+        # --- attempt 1: sidebar text match → STRICT verification ---
+        if not matched:
+            prev_composer = get_composer_recipient_name(driver)
+            label = try_select_from_sidebar(driver, aliases)
+            _dbg("ATT1", label=label, prev_composer=prev_composer)
+            if label:
+                matched, matched_src = get_current_recipient(
+                    driver, aliases, real_search_name,
+                    prev_composer=prev_composer, known_label=label, timeout=6, require_tb=True
+                )
+                _dbg("ATT1_RESULT", matched=matched, src=matched_src)
+                if matched:
+                    learn_and_cache(driver, aliases, matched)
+
+        # --- attempt 2: cold full reload to cached URL → STRICT verification ---
+        if (not matched and not jumped_directly and target_url and target_thread_id
+                and driver.current_url.rstrip("/") != target_url.rstrip("/")):
+            _dbg("ATT2", target_url=target_url)
+            driver.get(target_url)
+            matched, matched_src = get_current_recipient(
                 driver, aliases, real_search_name,
-                prev_composer=prev_composer, known_label=clean, timeout=8)
-            _dbg("ATT3_RESULT", matched=matched)
+                timeout=8, expected_thread_id=target_thread_id, require_tb=True
+            )
+            _dbg("ATT2_RESULT", matched=matched, src=matched_src)
             if matched:
                 learn_and_cache(driver, aliases, matched)
-        except Exception as e:
-            print(f'[ERROR] Search failed: {e}')
+
+        # --- attempt 3: search bar → STRICT verification ---
+        if not matched:
+            try:
+                search = wait.until(EC.element_to_be_clickable(
+                    (By.CSS_SELECTOR,
+                     "input[placeholder='Search Messenger'], input[aria-label='Search Messenger']")))
+                search.click()
+                search.send_keys(Keys.CONTROL, "a")
+                search.send_keys(Keys.BACKSPACE)
+                search.send_keys(real_search_name)
+                _dbg("ATT3_SEARCH_TYPED", q=real_search_name)
+
+                wait_search = WebDriverWait(driver, 8, poll_frequency=0.05,
+                                            ignored_exceptions=(StaleElementReferenceException,))
+                contact = wait_search.until(EC.element_to_be_clickable(
+                    (By.XPATH,
+                     "//li[@role='option' and not(contains(@aria-label, 'Search messages'))]")))
+
+                label = contact.get_attribute("aria-label") or contact.text
+                _dbg("ATT3_CONTACT", label=label)
+                clean = clean_display_name(label).lower()
+                if clean and clean not in aliases:
+                    aliases.append(clean)
+
+                prev_composer = get_composer_recipient_name(driver)
+                try:
+                    contact.click()
+                except Exception:
+                    driver.execute_script("arguments[0].click();", contact)
+
+                matched, matched_src = get_current_recipient(
+                    driver, aliases, real_search_name,
+                    prev_composer=prev_composer, known_label=clean, timeout=8, require_tb=True
+                )
+                _dbg("ATT3_RESULT", matched=matched, src=matched_src)
+                if matched:
+                    learn_and_cache(driver, aliases, matched)
+            except Exception as e:
+                print(f'[ERROR] Search failed: {e}')
+                return
+
+        if not matched:
+            print('[ERROR] Could not verify the intended thread. Message NOT sent.')
             return
 
-    if not matched:
-        print('[ERROR] Could not open the intended thread. Message NOT sent.')
-        return
+        _dbg("THREAD_VERIFIED", matched=matched, src=matched_src, elapsed=round(time.time() - t0, 2))
 
-    # --- type & send ---
-    _dbg("TEXTBOX_SEARCH", matched=matched)
-    textbox = wait.until(
-        EC.presence_of_element_located((By.CSS_SELECTOR, "div[role='textbox']")))
-    _dbg("TEXTBOX_OK")
+        # --- locate textbox ---
+        textbox = wait.until(
+            EC.presence_of_element_located((By.CSS_SELECTOR, "div[role='textbox']")))
+        _dbg("TEXTBOX_OK")
 
-    if file_path:
-        files = [file_path] if isinstance(file_path, str) else file_path
-        valid_files = [str(Path(f).resolve()) for f in files if os.path.exists(str(Path(f).resolve()))]
+        # --- prepare files & wait for background voice TTS ---
+        if files:
+            for f in files:
+                if _is_voice_marker(f):
+                    has_voice = True
+                    if voice_thread is not None:
+                        voice_thread.join()
+                    voice_mp3 = voice_result["path"]
+                    if voice_mp3:
+                        temp_files.append(voice_mp3)
+                        valid_files.append(voice_mp3)
+                elif f:
+                    resolved = str(Path(f).resolve())
+                    if os.path.exists(resolved):
+                        has_other_files = True
+                        valid_files.append(resolved)
+
+            if has_voice and not valid_files:
+                print("[ERROR] Voice message could not be generated. Message NOT sent.")
+                return
+
+            if valid_files:
+                file_box = wait.until(EC.presence_of_element_located(
+                    (By.XPATH, "//input[@type='file']")))
+                file_box.send_keys("\n".join(valid_files))
+                try:
+                    WebDriverWait(driver, 12, poll_frequency=0.2).until(
+                        lambda d: len(d.find_elements(
+                            By.CSS_SELECTOR,
+                            "[aria-label*='Remove attachment' i], [aria-label*='Remove' i][role='button']"
+                        )) >= len(valid_files)
+                    )
+                except Exception:
+                    pass
+
+        if has_voice and not has_other_files:
+            msg = f"Voice message\n{SIGNATURE}"
+        elif SIGNATURE not in msg:
+            msg = f"{msg}\n{SIGNATURE}" if msg else f"files sent by {SIGNATURE}"
+
+        # --- final ~2ms identity gate right before pressing Enter ---
+        final_info = get_thread_identity(driver)
+        final_matched, final_src = _verify_identity(
+            final_info, aliases, real_search_name, require_tb=True
+        )
+        if not final_matched:
+            print(f"[ERROR] Pre-send verification failed (thread changed before sending). Message NOT sent. info={final_info}")
+            return
+        _dbg("FINAL_GATE_OK", matched=final_matched, src=final_src)
+
+        _dbg("TYPING", final_msg=msg)
+        type_message(driver, textbox, msg)
+        _dbg("TYPED", elapsed=round(time.time() - t0, 2))
+
         if valid_files:
-            file_box = wait.until(EC.presence_of_element_located(
-                (By.XPATH, "//input[@type='file']")))
-            # Chromium attaches multiple files by passing paths joined by newline
-            file_box.send_keys("\n".join(valid_files))
             try:
-                WebDriverWait(driver, 12, poll_frequency=0.2).until(
+                WebDriverWait(driver, 15, poll_frequency=0.2).until(
                     lambda d: len(d.find_elements(
                         By.CSS_SELECTOR,
-                        "[aria-label*='Remove attachment' i], [aria-label*='Remove' i][role='button']"
-                    )) >= len(valid_files)
+                        "[aria-label*='Remove attachment' i]"
+                    )) == 0
                 )
             except Exception:
                 pass
-
-    msg = msg.replace("\\n", "\n")
-    if SIGNATURE not in msg:
-        msg = f"{msg}\n{SIGNATURE}" if msg else f"files sent by {SIGNATURE}"
-
-    _dbg("TYPING", final_msg=msg)
-    type_message(driver, textbox, msg)
-    _dbg("TYPED", elapsed=round(time.time()-t0, 2))
-
-    if file_path:
-        # Ensure attachments clear composer and network finishes before quitting headless browser
-        try:
-            WebDriverWait(driver, 15, poll_frequency=0.2).until(
-                lambda d: len(d.find_elements(
-                    By.CSS_SELECTOR,
-                    "[aria-label*='Remove attachment' i]"
-                )) == 0
-            )
-        except Exception:
-            pass
-        # Dynamic wait for upload to complete
-        try:
-            WebDriverWait(driver, 5.0, poll_frequency=0.1).until(
-                lambda d: d.execute_script(
-                    "return !document.querySelector('[role=\"main\"] [aria-label*=\"Uploading\" i]');"
+            try:
+                WebDriverWait(driver, 5.0, poll_frequency=0.1).until(
+                    lambda d: d.execute_script(
+                        "return !document.querySelector('[role=\"main\"] [aria-label*=\"Uploading\" i]');"
+                    )
                 )
-            )
-        except Exception:
-            pass
+            except Exception:
+                pass
+    finally:
+        # Ensure background TTS thread finished and clean up any temp mp3 even on early return/error
+        if voice_thread is not None and voice_thread.is_alive():
+            voice_thread.join(timeout=10)
+        if voice_result.get("path") and voice_result["path"] not in temp_files:
+            temp_files.append(voice_result["path"])
+        for tmp_f in temp_files:
+            try:
+                if os.path.exists(tmp_f):
+                    os.remove(tmp_f)
+                    _dbg("TEMP_DELETED", path=tmp_f)
+            except OSError as e:
+                print(f"[WARN] Could not delete temp voice file {tmp_f}: {e}")
 
     print(f'[SUCCESS] Message sent to {matched} in {time.time() - t0:.1f}s')
     print("==========================================\n")
-
 
 def send_messages(the_list):
     try:

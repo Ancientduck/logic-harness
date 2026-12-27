@@ -8,8 +8,7 @@ import time
 import os
 from dotenv import load_dotenv
 load_dotenv()
-from scipy import signal
-from groq import Groq
+import requests
 
 from logic_audio_system import logic_voice   # your existing module
 
@@ -52,7 +51,9 @@ GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 if not GROQ_API_KEY:
     raise RuntimeError("Set GROQ_API_KEY environment variable")
 
-client = Groq(api_key=GROQ_API_KEY)
+GROQ_TRANSCRIBE_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
+_http_session = requests.Session()
+_http_session.headers.update({"Authorization": f"Bearer {GROQ_API_KEY}"})
 vad = webrtcvad.Vad(VAD_AGGRESSIVENESS)
 
 
@@ -61,12 +62,14 @@ vad = webrtcvad.Vad(VAD_AGGRESSIVENESS)
 # ============================================================
 
 def stop_all_audio():
-    logic_voice.interrupted = True
     try:
-        logic_voice.speak_queue.queue.clear()
+        logic_voice.stop_voice()
+    except Exception:
+        logic_voice.interrupted = True
+    try:
+        sd.stop()
     except Exception:
         pass
-    sd.stop()
 
 
 def frame_rms(audio_bytes: bytes) -> float:
@@ -88,25 +91,40 @@ def calibrate_noise(stream, duration_ms: int = 600) -> float:
     return max(float(np.percentile(levels, 75)), MIN_RMS)
 
 
+# Precomputed 3rd-order Butterworth bandpass (100-7500 Hz @ 16 kHz) SOS matrix (b0, b1, b2, a1, a2)
+_SOS_BANDPASS = (
+    (0.7896456855871476, 1.5792913711742953, 0.7896456855871476, 1.7874796508045752, 0.8225665772532337),
+    (1.0, 0.0, -1.0, -0.14129062153977356, -0.7883364345850924),
+    (1.0, -2.0, 1.0, -1.9600542935971168, 0.9615695050854232),
+)
+
+def _sosfilt_bandpass(audio_arr: np.ndarray) -> np.ndarray:
+    arr = audio_arr.astype(np.float64, copy=False).tolist()
+    for b0, b1, b2, a1, a2 in _SOS_BANDPASS:
+        z1 = 0.0
+        z2 = 0.0
+        for i, xi in enumerate(arr):
+            yi = b0 * xi + z1
+            z1 = b1 * xi - a1 * yi + z2
+            z2 = b2 * xi - a2 * yi
+            arr[i] = yi
+    return np.asarray(arr, dtype=np.float64)
+
 def apply_voicing_bandpass(audio_bytes: bytes) -> bytes:
-    """Bandpass 100Hz-8kHz: kills boost hiss above 8k and rumble below 100."""
-    audio = np.frombuffer(audio_bytes, dtype=np.int16).astype(np.float32)
+    """Bandpass 100Hz-7.5kHz: kills boost hiss above 7.5k and rumble below 100."""
+    audio = np.frombuffer(audio_bytes, dtype=np.int16)
     if len(audio) < 10:
         return audio_bytes
-    sos = signal.butter(3, [100, 7500], btype="bandpass", fs=SAMPLE_RATE, output="sos")
-    filtered = signal.sosfilt(sos, audio)
+    filtered = _sosfilt_bandpass(audio)
     filtered = np.clip(filtered, -32768, 32767)
     return filtered.astype(np.int16).tobytes()
 
-
-
 def _frame_bandpass(audio_bytes: bytes) -> bytes:
-    """Filter a single 30ms frame: kill boost static above 8k before VAD sees it."""
-    audio = np.frombuffer(audio_bytes, dtype=np.int16).astype(np.float32)
+    """Filter a single 30ms frame: kill boost static above 7.5k before VAD sees it."""
+    audio = np.frombuffer(audio_bytes, dtype=np.int16)
     if len(audio) < 10:
         return audio_bytes
-    sos = signal.butter(3, [100, 7500], btype="bandpass", fs=SAMPLE_RATE, output="sos")
-    filtered = signal.sosfilt(sos, audio)
+    filtered = _sosfilt_bandpass(audio)
     return np.clip(filtered, -32768, 32767).astype(np.int16).tobytes()
 
 def pcm_to_wav_buffer(pcm_bytes: bytes) -> io.BytesIO:
@@ -264,14 +282,19 @@ def get_voice() -> str | None:
     for attempt in range(2):
         try:
             wav_buf.seek(0)
-            result = client.audio.transcriptions.create(
-                model="whisper-large-v3-turbo",
-                language="en",
-                file=("audio.wav", wav_buf),
-                prompt="LOGIC",
-                temperature=0.0,
+            resp = _http_session.post(
+                GROQ_TRANSCRIBE_URL,
+                files={"file": ("audio.wav", wav_buf, "audio/wav")},
+                data={
+                    "model": "whisper-large-v3-turbo",
+                    "language": "en",
+                    "prompt": "LOGIC",
+                    "temperature": "0.0",
+                },
+                timeout=30,
             )
-            text = (result.text or "").strip()
+            resp.raise_for_status()
+            text = (resp.json().get("text") or "").strip()
 
             if not text:
                 return None

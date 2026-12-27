@@ -29,12 +29,12 @@ def put_scripts():
     py_files = list(folder.glob('*.py'))
     global usable_scripts, manual_scripts
     for file in py_files:
-        if file.name in manual_scripts:
+        if file.stem in manual_scripts:
             continue
         if _script_needs_args(file):
-            manual_scripts.append(file.name)
+            manual_scripts.append(file.stem)
         else:
-            usable_scripts.append(file.name)
+            usable_scripts.append(file.stem)
 put_scripts()
 
 
@@ -187,6 +187,7 @@ Output ONE per turn: <tool>{{"name":"name","args":[...]}}</tool>
 - chat_monitor (args:["inbox_name"]) → connect Messenger inbox
 - read_skill (["name"]) → Read a skill.md file from available skills using the folder name
 - search_net (args:["query"]) → factual/technical lookup. Use before debugging, scraping sites, or YT transcripts.
+- scrape_site (args:["url"]) → scrapes the site
 - set_reminder (args:["text","YYYY-MM-DD","HH:MM:SS","next_launch_bool"]) → background timer with date, time. ALWAYS set next_launch to True by default so that the reminder persists across session restarts and fires on the next application launch if missed.
 - read_credential (args:['filename']) → read files containing tokens: {", ".join(f for f in (lambda p: (os.makedirs(p, exist_ok=True) or os.listdir(p)))(os.path.join(os.path.dirname(os.path.abspath(__file__)), "logic_tools", "oauth_token_files")) if f.endswith(".json"))} read credential when it's relevant
 - dispatch (args:[["vinci"|"sage"|"both","task"],...]) → async parallel subtasks to VINCI & SAGE. They report back to you.
@@ -197,17 +198,16 @@ Output ONE per turn: <tool>{{"name":"name","args":[...]}}</tool>
   save: ["save", ["fact", ["p:w", ...]]] | update: ["update", ["id_or_word", "new_or_empty", ["p:w", ...]]] | find: ["find", ["query"]] | delete: ["delete", ["id_or_word"]]
 
 AVAILABLE SCRIPTS: {', '.join(usable_scripts) if usable_scripts else 'None.'}
-- scrape_site.py (['url'])
-- download_file.py → 2-step: ['url'] = scan+list (optional '--ext','pdf,zip'); ['url','1,2,3'] = download. Optional '--out','dir'
-- yt_vid_transcript.py (["video link"]) → transcript then summarize
-- send_message_to_messenger.py (args:[[name,msg]] or [[name,msg,file_path]]) → nested batch. file_path optional (str or list). Always speak as LOGIC (yourself). If sending messages on behalf of the user, state that Logic is messaging on their behalf or introduce yourself clearly. English unless told otherwise.
-- code_mapper.py ([file,save_path]) → ONLY if user explicitly asks
-- click_phone_button.py (["name"])
-- calendar_add_multiple_events.py ([["YYYY-MM-DD","HH:00-HH:MM","Name","color_id"]])
-- find_file.py (["file_name"]) → returns exact path using everything app API
-- read_file.py (['path']) → auto-detect encoding, read file content
-- read_messenger_unread_messages.py (no args = all unread; ["name"] = targeted inbox, last 10 msgs)
-- get_schedule.py (["YYYY-MM-DD"]) → calendar events (defaults to today)
+- download_file → 2-step: ['url'] = scan+list (optional '--ext','pdf,zip'); ['url','1,2,3'] = download. Optional '--out','dir'
+- yt_vid_transcript (["video link"]) → transcript then summarize
+- send_message_to_messenger (args:[[name,msg]] or [[name,msg,file_path]]) → nested batch. file_path optional (str or list). Pass "voice" as file_path to synthesize msg into a temp mp3 voice message. Always speak as LOGIC (yourself). If sending messages on behalf of the user, state that Logic is messaging on their behalf or introduce yourself clearly. English unless told otherwise.
+- code_mapper ([file,save_path]) → ONLY if user explicitly asks
+- click_phone_button (["name"])
+- calendar_add_multiple_events ([["YYYY-MM-DD","HH:00-HH:MM","Name","color_id"]])
+- find_file (["file_name"]) → returns exact path using everything app API
+- read_file (['path']) → auto-detect encoding, read file content
+- read_messenger_unread_messages (no args = all unread; ["name"] = targeted inbox, last 10 msgs)
+- get_schedule (["YYYY-MM-DD"]) → calendar events (defaults to today)
 
 </tools>
 
@@ -232,7 +232,7 @@ AVAILABLE SCRIPTS: {', '.join(usable_scripts) if usable_scripts else 'None.'}
 User: find info on X
 LOGIC: <tool>{{"name":"search_net","args":["info about X"]}}</tool>
 User: Send a message to John saying hello and report.txt.
-LOGIC: <tool>{{"name":"send_message_to_messenger.py","args":[["John","hello",["report.txt"]]]}}</tool>
+LOGIC: <tool>{{"name":"send_message_to_messenger","args":[["John","hello",["report.txt"]]]}}</tool>
 </examples>
 """
 

@@ -24,6 +24,7 @@ import os
 import queue
 import random
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -63,7 +64,6 @@ from textual.worker import get_current_worker
 #  Ctrl+Backspace deletes word-by-word · Ctrl+Enter inserts a newline
 # ══════════════════════════════════════════════════════════════════════════════
 
-from textual.message import Message  # noqa: E402
 USE_REAL = True  
 
 # When True, mount SCRIPT_RESULT / THREAD payloads as SYS so you can see
@@ -71,160 +71,6 @@ USE_REAL = True
 # Live [OUTPUT] panels still show streamed lines either way.
 SHOW_LOGIC_FEEDBACK = True
 
-
-try:
-    from textual.widgets.text_area import Selection  # noqa: F401,E402
-except Exception:
-    Selection = None
-
-
-class ChatComposer(TextArea):
-    """Multiline chat composer.
-
-    Enter = send · Ctrl+Enter / Shift+Enter / Ctrl+J = newline
-    Ctrl+Backspace / Ctrl+W / Ctrl+H = delete previous word
-    """
-
-    class Submitted(Message):
-        """Posted when Enter is pressed (`event.value` holds the text)."""
-
-        def __init__(self, composer: "ChatComposer", value: str) -> None:
-            super().__init__()
-            self.composer = composer
-            self.value = value
-
-        @property
-        def input(self):
-            # compat alias so old handler code using `event.input.*` keeps working
-            return self.composer
-
-    BINDINGS = [
-        Binding("enter", "submit", "Send", show=False),
-        Binding("ctrl+enter", "newline", "New line", show=False),
-        Binding("shift+enter", "newline", show=False),
-        Binding("ctrl+j", "newline", show=False),           # terminal fallback
-        Binding("ctrl+backspace", "delete_word_left", show=False),
-        Binding("alt+backspace", "delete_word_left", show=False),
-        Binding("ctrl+w", "delete_word_left", show=False),  # terminal fallback
-        Binding("ctrl+h", "delete_word_left", show=False),  # terminal fallback
-        Binding("tab", "app.focus_next", show=False),
-    ]
-
-    MAX_VISIBLE_LINES = 8
-
-    def __init__(self, *args, **kwargs) -> None:
-        if args:  # Input-style positional placeholder
-            self._placeholder = str(args[0])
-            args = args[1:]
-        else:
-            self._placeholder = kwargs.pop("placeholder", "")
-        kwargs.setdefault("soft_wrap", True)
-        kwargs.setdefault("show_line_numbers", False)
-        super().__init__(*args, **kwargs)
-
-    # ── Input-compatible .value ────────────────────────────────────────────
-    @property
-    def value(self) -> str:
-        return self.text
-
-    @value.setter
-    def value(self, new_value: str) -> None:
-        try:
-            self.text = new_value
-        except Exception:
-            self.load_text(new_value)
-
-    def clear(self) -> None:
-        self.value = ""
-        self._sync_height()
-
-    def on_mount(self) -> None:
-        try:
-            super().on_mount()
-        except Exception:
-            pass
-        try:
-            self.placeholder = self._placeholder   # newer Textual only
-        except Exception:
-            pass
-        self._sync_height()
-        self.set_interval(0.12, self._sync_height)
-
-    def _sync_height(self) -> None:
-        lines = max(1, self.text.count("\n") + 1)
-        self.styles.height = min(lines, self.MAX_VISIBLE_LINES)
-
-    # ── actions ────────────────────────────────────────────────────────────
-    def action_submit(self) -> None:
-        text = self.text.strip()
-        if not text:
-            return
-        self.post_message(self.Submitted(self, text))
-        self.clear()
-
-    def action_newline(self) -> None:
-        self.insert("\n")
-        self._sync_height()
-
-    def action_delete_word_left(self) -> None:
-        # If a range is selected, delete it wholesale first.
-        try:
-            if self.selected_text:
-                sel = self.selection
-                start, end = sorted((sel.anchor, sel.cursor))
-                self.delete(start, end)
-                try:
-                    self.selection = Selection(self.cursor_location, self.cursor_location)
-                except Exception:
-                    pass
-                return
-        except Exception:
-            pass
-
-        row, col = self.cursor_location
-        lines = self.text.split("\n")
-        if col == 0:
-            if row > 0:  # start of line → join with the line above
-                self.delete((row - 1, len(lines[row - 1])), (row, 0))
-            return
-        line = lines[row] if row < len(lines) else ""
-        start = col
-        while start > 0 and not line[start - 1].isspace():
-            start -= 1
-        if start == col:  # caret sat right after whitespace: eat it + word
-            while start > 0 and line[start - 1].isspace():
-                start -= 1
-            while start > 0 and not line[start - 1].isspace():
-                start -= 1
-        if start != col:
-            self.delete((row, start), (row, col))
-        self._sync_height()
-
-
-class SmartInput(Input):
-    """Single-line Input with Ctrl+Backspace word delete (for any other inputs)."""
-
-    BINDINGS = [
-        Binding("ctrl+backspace", "delete_word_left", show=False),
-        Binding("ctrl+w", "delete_word_left", show=False),
-        Binding("ctrl+h", "delete_word_left", show=False),
-    ]
-
-    def action_delete_word_left(self) -> None:
-        value, pos = self.value, self.cursor_position
-        if pos == 0:
-            return
-        start = pos
-        while start > 0 and not value[start - 1].isspace():
-            start -= 1
-        if start == pos:
-            while start > 0 and value[start - 1].isspace():
-                start -= 1
-            while start > 0 and not value[start - 1].isspace():
-                start -= 1
-        self.value = value[:start] + value[pos:]
-        self.cursor_position = start
-# ──────────────────────────── end INPUT UPGRADES ────────────────────────────
 
 # ─── Configuration ────────────────────────────────────────────────────────────
 
@@ -268,7 +114,7 @@ SINK_BATCH_LINES = 200                # sink lines merged per stream chunk
 # ── Copy system (F2 copy mode / alt+c / clipboard / disk mirror) ─────────────
 TRANSCRIPT_LOG_NAME = "tui_transcript.log"
 TRANSCRIPT_LOG_MAX_BYTES = 5 * 1024 * 1024  # rotate to .old at 5 MB
-COPY_CLIP_TIMEOUT = 3.0                     # seconds per external clipboard tool
+COPY_CLIP_TIMEOUT = 1.5                     # seconds per external clipboard tool
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -321,20 +167,6 @@ def _cap_text_middle(text: str, cap: int, head: int,
 _TRANSCRIPT_LOG_LOCK = threading.Lock()
 
 
-def _osc52_copy(text: str) -> bool:
-    """Raw OSC 52 clipboard escape (last resort; terminal must support it)."""
-    try:
-        import base64
-        data = base64.b64encode(text.encode("utf-8", "replace")).decode("ascii")
-        if len(data) > 75_000:  # most terminals silently drop oversized payloads
-            return False
-        sys.stdout.write(f"\x1b]52;c;{data}\x1b\\")
-        sys.stdout.flush()
-        return True
-    except Exception:
-        return False
-
-
 def _copy_text_to_clipboard(text: str) -> str:
     """Copy text via an external OS tool, then pyperclip. Returns channel or ''.
 
@@ -364,6 +196,8 @@ def _copy_text_to_clipboard(text: str) -> str:
                 ["xclip", "-selection", "clipboard"],
                 ["xsel", "--clipboard", "--input"],
             ):
+                if not shutil.which(cmd[0]):
+                    continue
                 try:
                     proc = subprocess.run(
                         cmd,
@@ -384,7 +218,7 @@ def _copy_text_to_clipboard(text: str) -> str:
         return "pyperclip"
     except Exception:
         pass
-    return "osc52" if _osc52_copy(text) else ""
+    return ""
 
 
 def _mirror_transcript(sender: str, text: str) -> None:
@@ -398,7 +232,8 @@ def _mirror_transcript(sender: str, text: str) -> None:
     if not body.strip():
         return
     try:
-        log_path = os.path.dirname(os.path.abspath(__file__)) +r"\logs"
+        log_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
+        os.makedirs(log_path, exist_ok=True)
         path = os.path.join(log_path, TRANSCRIPT_LOG_NAME)
         with _TRANSCRIPT_LOG_LOCK:
             try:
@@ -740,11 +575,17 @@ def _merge_sink_and_gen(gen):
     block first.
     """
     DONE = object()
+    stop = threading.Event()
+    with _sink_q.mutex:
+        _sink_q.queue.clear()   # no leftovers from a cancelled turn
     chunk_q: "queue.Queue[object]" = queue.Queue()
 
     def _drive():
         try:
             for c in gen:
+                if stop.is_set():
+                    gen.close()
+                    break
                 chunk_q.put(c)
         except BaseException as e:
             chunk_q.put(f"\n[stream error: {type(e).__name__}: {e}]\n")
@@ -768,8 +609,10 @@ def _merge_sink_and_gen(gen):
                 break
         return "".join(batch) if batch else None
 
-    opened = False
-    while True:
+    def _merged():
+      opened = False
+      beat = time.monotonic()
+      while True:
         # 1. Drain any lines the backend's sink pushed since last loop.
         while True:
             merged = _drain_sink_batch()
@@ -782,8 +625,11 @@ def _merge_sink_and_gen(gen):
 
         # 2. Wait for the next generator chunk.
         try:
-            item = chunk_q.get(timeout=0.03)
+            item = chunk_q.get(timeout=0.05)
         except queue.Empty:
+            if time.monotonic() - beat >= 0.25:
+                beat = time.monotonic()
+                yield ""  # lets the UI check for Esc and repaint
             continue
 
         if item is DONE:
@@ -806,6 +652,11 @@ def _merge_sink_and_gen(gen):
             yield "</tool_result>\n\n"
             opened = False
         yield item
+
+    try:
+        yield from _merged()
+    finally:
+        stop.set()
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -1345,21 +1196,15 @@ def run_sandboxed(code: str, filename: str = "scratch.py", timeout: float = 8.0)
     t1.start(); t2.start()
 
     deadline = time.monotonic() + timeout
-    done_readers = 0
-    while done_readers < 2:
-        if time.monotonic() > deadline and proc.poll() is None:
+    while t1.is_alive() or t2.is_alive() or not out_q.empty():
+        if time.monotonic() > deadline:
             proc.kill()
             yield ("stderr", f"\n[timeout after {timeout}s — process killed]\n")
+            break
         try:
-            tag, line = out_q.get(timeout=0.05)
-            yield (tag, line)
+            yield out_q.get(timeout=0.05)
         except queue.Empty:
-            if not t1.is_alive():
-                done_readers = max(done_readers, 1)
-            if not t2.is_alive():
-                done_readers = max(done_readers, 2)
-            if proc.poll() is not None and out_q.empty() and not t1.is_alive() and not t2.is_alive():
-                break
+            pass
 
     try:
         proc.wait(timeout=2)
@@ -2192,6 +2037,36 @@ class ChatInputArea(TextArea):
         ),
     ]
 
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.sent: list[str] = []
+        self._pos = 0
+        self._draft = ""
+
+    def remember(self, text: str) -> None:
+        if not self.sent or self.sent[-1] != text:
+            self.sent = (self.sent + [text])[-100:]
+        self._pos, self._draft = len(self.sent), ""
+
+    def _recall(self, pos: int) -> None:
+        if self._pos == len(self.sent):
+            self._draft = self.text
+        self._pos = pos
+        self.text = self.sent[pos] if pos < len(self.sent) else self._draft
+        self.move_cursor(self.document.end)
+
+    def action_cursor_up(self, select: bool = False) -> None:
+        if not select and self.cursor_at_first_line and self._pos > 0:
+            self._recall(self._pos - 1)
+        else:
+            super().action_cursor_up(select)
+
+    def action_cursor_down(self, select: bool = False) -> None:
+        if not select and self.cursor_at_last_line and self._pos < len(self.sent):
+            self._recall(self._pos + 1)
+        else:
+            super().action_cursor_down(select)
+
     def action_submit_chat(self) -> None:
         self.app.action_submit_chat()
 
@@ -2710,50 +2585,9 @@ class AgentBlock(Widget):
         return self._render_final()
 
 
-class StatusSpinner(Widget):
-    FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
-
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        self._message = ""
-        self._frame = 0
-        self._timer = None
-
-    def start(self, text: str) -> None:
-        self._message = text
-        if self._timer is None:
-            self._timer = self.set_interval(SPINNER_INTERVAL, self._tick)
-        self.refresh()
-
-    def stop(self) -> None:
-        self._message = ""
-        self.refresh()
-
-    def _tick(self) -> None:
-        if self._message:
-            self._frame = (self._frame + 1) % len(self.FRAMES)
-            self.refresh()
-
-    def render(self):
-        if not self._message:
-            return Text("")
-        t = Text()
-        t.append(f"{self.FRAMES[self._frame]} ", style="bold #e5e5e5")
-        t.append(f"{self._message}", style="#a3a3a3")
-        started = getattr(self.app, "_op_started", 0.0)
-        if started:
-            t.append(f" {time.monotonic() - started:.1f}s", style="#525252")
-        return t
-
-
 # ══════════════════════════════════════════════════════════════════════════════
 #  PANELS (MEMORY & TOOLS)
 # ══════════════════════════════════════════════════════════════════════════════
-
-
-class MemoryPanel(Vertical):
-    def compose(self) -> ComposeResult:
-        yield RichLog(id="memory-log", wrap=True, max_lines=500, markup=False)
 
 
 class ToolPanel(Vertical):
@@ -2882,18 +2716,18 @@ class CopyModeScreen(ModalScreen):
 
 HELP_MARKDOWN = """\
 ### Keybindings
-* **Esc** : Interrupt the running LOGIC turn (focus input when idle)
+* **Esc** : Focus the input box
 * **F2** : Copy mode — full transcript in a scrollable text box:
   drag to select · Ctrl+A select all · Ctrl+C copy selection · Esc close
 * **Alt + C** : Copy LOGIC's last reply straight to the clipboard
 * **tui_transcript.log** : every chat line is mirrored to this file next to
   the app (5 MB rotation) — a copy safety net that works even if the TUI dies
 * **Ctrl + Q** : Exit application
-* **Ctrl + 1..5** : Jump to Chat / Hall / Memory / Tools / Help
+* **Ctrl + 1..4** : Jump to Chat / Hall / Tools / Help
+* **Up / Down** : Recall earlier messages (at the first / last line)
 * **Enter** : Send message
-* **Shift + Enter** : Insert newline *(requires a Kitty-protocol terminal:
-* **Alt + Enter** : Insert newline *(works on every terminal — use this
-  if Shift+Enter just sends on your setup)*
+* **Alt + Enter** / **Shift + Enter** : Insert newline (Shift needs a
+  Kitty-protocol terminal)
 * **Ctrl + A** : Select all text in the input box
 * **Alt + Backspace** / **Ctrl + W** : Delete previous word
 * **Backspace** / **Ctrl + Backspace** : Delete one character
@@ -2902,7 +2736,7 @@ HELP_MARKDOWN = """\
 * `/vinci <task>` : Dispatch to VINCI (OS/Code)
 * `/sage <task>` : Dispatch to SAGE (Web/Research)
 * `/both <task>` : Dispatch to both agents
-* `/stop` : Interrupt LOGIC's current turn (kills a running script) + halt sub-agents
+* `/stop` : Halt both sub-agents
 * `/stop vinci` / `/stop sage` / `/stop both` : Interrupt sub-agents only
 * `/reset vinci` / `/reset sage` / `/reset both` : Wipe sub-agent memory
 
@@ -2911,6 +2745,7 @@ Plain text such as `vinci check logs` is sent to LOGIC as normal chat.
 ### Slash Commands
 * `/clear` : Clear chat view
 * `/compact` : Compact chat memory
+* `/v` : Toggle voice mode
 * `/hall` : Switch to Logic Hall tab
 * `/chat` : Switch back to the chat tab
 * `/demo` : List runnable sandbox demos · `/demo <key>` : Run one (sim mode)
@@ -2931,6 +2766,11 @@ tree_walk · hash_bench · async_demo · palindrome
 # ══════════════════════════════════════════════════════════════════════════════
 #  MAIN APPLICATION
 # ══════════════════════════════════════════════════════════════════════════════
+
+
+def _fmt_secs(secs: float) -> str:
+    m, sec = divmod(int(secs), 60)
+    return f"{m}m {sec:02d}s" if m else f"{sec}s"
 
 
 class LogicTUI(App):
@@ -3104,10 +2944,6 @@ class LogicTUI(App):
         color: #525252;
     }
 
-    #spinner-slot {
-        width: auto;
-    }
-
     #hall-panels {
         height: 1fr;
         width: 1fr;
@@ -3171,7 +3007,7 @@ class LogicTUI(App):
         margin: 1 0;
     }
 
-    #memory-widget, #tools-widget {
+    #tools-widget {
         padding: 1;
     }
     """
@@ -3183,14 +3019,13 @@ class LogicTUI(App):
 
     BINDINGS = [
         ("ctrl+q", "quit", "Quit"),
-        ("escape", "focus_input", "Stop / Focus Input"),
+        ("escape", "focus_input", "Focus Input"),
         ("f2", "copy_mode", "Copy mode"),
         ("alt+c", "copy_last_reply", "Copy last reply"),
         ("ctrl+1", "switch_tab('pane-chat')", "Chat"),
         ("ctrl+2", "switch_tab('pane-hall')", "Hall"),
-        ("ctrl+3", "switch_tab('pane-memory')", "Memory"),
-        ("ctrl+4", "switch_tab('pane-tools')", "Tools"),
-        ("ctrl+5", "switch_tab('pane-help')", "Help"),
+        ("ctrl+3", "switch_tab('pane-tools')", "Tools"),
+        ("ctrl+4", "switch_tab('pane-help')", "Help"),
     ]
 
     is_processing = reactive(False)
@@ -3202,10 +3037,7 @@ class LogicTUI(App):
         self._op_started = 0.0
         self._last_op_s: float | None = None
         self._input_len = 0
-        self._stream_state: "tuple[ChatMessage, str] | None" = None
-        self._stream_chunk_at = 0.0
         self._active_stream_worker = None   # set by _dispatch_prompt / greeting
-        self._suppress_results_until = 0.0  # drop late SCRIPT_RESULT after /stop
 
     def compose(self) -> ComposeResult:
         yield TopBar(id="topbar")
@@ -3223,9 +3055,6 @@ class LogicTUI(App):
                         yield Static(" SAGE · WEB / RESEARCH ENGINE ", classes="hall-title", id="sage-title")
                         yield ScrollableContainer(id="hall-sage-scroll", classes="hall-scroll")
 
-            with TabPane("Memory", id="pane-memory"):
-                yield MemoryPanel(id="memory-widget")
-
             with TabPane("Tools", id="pane-tools"):
                 yield ToolPanel(id="tools-widget")
 
@@ -3240,18 +3069,8 @@ class LogicTUI(App):
                 yield Button("SEND", variant="primary", id="send-btn")
             with Horizontal(id="hint-row"):
                 yield Static(id="dock-hint")
-                yield StatusSpinner(id="spinner-slot")
 
     def on_mount(self) -> None:
-        # ── MOUSE LEAK FIX (patch_mouse.py) ──
-        # Force SGR mouse mode to prevent Kitty/urxvt escape sequences
-        # from leaking as visible garbage ("E123123u8") when the terminal's
-        # capability detection disagrees with Textual's negotiation.
-        try:
-            self._mouse_protocol = "sgr"
-        except AttributeError:
-            pass
-
         self._update_hud()
         self.query_one(ToolPanel).refresh_scripts()
 
@@ -3267,6 +3086,7 @@ class LogicTUI(App):
         self._send_system_greeting()
         self.set_interval(HALL_DRAIN_INTERVAL, self._drain_hall_stream_queue)
         self.set_interval(0.25, self._background_poll)
+        self.set_interval(SPINNER_INTERVAL, self._tick_timer)
 
         try:
             threading.Thread(target=self._voice_listen_loop, daemon=True).start()
@@ -3312,6 +3132,10 @@ class LogicTUI(App):
         except Exception:
             pass
 
+    def _tick_timer(self) -> None:
+        if self.is_processing:
+            self._refresh_hint()
+
     def _refresh_hint(self) -> None:
         try:
             hint = self.query_one("#dock-hint", Static)
@@ -3319,13 +3143,15 @@ class LogicTUI(App):
             return
         t = Text()
         if self.is_processing:
-            t.append(" logic is working — ESC or /stop interrupts · running scripts are killed ", style="#525252")
+            secs = time.monotonic() - self._op_started
+            frame = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[int(secs / SPINNER_INTERVAL) % 10]
+            t.append(f" {frame} LOGIC is working… {_fmt_secs(secs)} ", style="bold #e5e5e5")
         else:
-            t.append(" enter send · shift+enter / alt+enter newline · f2 copy · esc focus ", style="#525252")
+            t.append(" enter send · alt+enter newline · f2 copy ", style="#525252")
         if self._pending_prompts:
             t.append(f"· {len(self._pending_prompts)} queued ", style="bold #e5e5e5")
-        if self._last_op_s is not None:
-            t.append(f"· last {self._last_op_s:.1f}s ", style="#333333")
+        if self._last_op_s is not None and not self.is_processing:
+            t.append(f"· worked for {_fmt_secs(self._last_op_s)} ", style="#a3a3a3")
         if self._input_len:
             t.append(f"· {self._input_len} ch ", style="#333333")
         hint.update(t)
@@ -3335,62 +3161,7 @@ class LogicTUI(App):
             self._input_len = len(event.text_area.text)
             self._refresh_hint()
 
-    def _interrupt_generation(self) -> bool:
-        """Stop the active LOGIC turn (Esc while busy, or bare /stop).
-
-        - Cancels the stream worker: the pipeline stops consuming and the
-          partial reply is finalized with a "[generation cancelled]" note.
-        - Hard-kills a RUNNING script subprocess via logic.py's own plumbing
-          (ai.script_results + ai.gen_code_terminator) — logic.py stays stock.
-        - Discards pending SCRIPT_RESULTs and drops late results for 15 s so
-          an interrupted tool's result cannot silently start a new turn.
-
-        A long-running TOOL handler (e.g. search_net) runs inside LOGIC's
-        generator and cannot be force-killed from the TUI; the UI stays
-        responsive, its eventual result is discarded, and the next chunk
-        (if any) is never displayed.
-        """
-        if not self.is_processing:
-            return False
-        interrupted = False
-        worker = getattr(self, "_active_stream_worker", None)
-        if worker is not None:
-            try:
-                worker.cancel()
-                interrupted = True
-            except Exception:
-                pass
-        try:
-            ai = logic_ai
-            if ai is not None:
-                proc = getattr(ai, "script_results", None)
-                if proc is not None and proc.poll() is None:
-                    try:
-                        proc.kill()
-                        interrupted = True
-                    except Exception:
-                        pass
-                if interrupted:
-                    try:
-                        ai.gen_code_terminator = True
-                    except Exception:
-                        pass
-        except Exception:
-            pass
-        if interrupted:
-            _discard_pending_script_results()
-            self._suppress_results_until = time.monotonic() + 15.0
-            self._mount_chat_msg(
-                "SYS",
-                "⏹ Interrupted. Running script killed (if any); "
-                "pending tool results discarded. A blocked tool call "
-                "finishes in the background but its result is dropped.",
-            )
-        return interrupted
-
     def action_focus_input(self):
-        if self.is_processing and self._interrupt_generation():
-            return
         self.query_one("#prompt-input", ChatInputArea).focus()
 
     # ── Copy system (restored) ───────────────────────────────────────────────
@@ -3466,11 +3237,9 @@ class LogicTUI(App):
     def _set_tab(self, pane_id: str):
         tabs = self.query_one("#tabs", TabbedContent)
         tabs.active = pane_id
-        # if pane_id == "pane-memory":
-        #     self.query_one(MemoryPanel).refresh_memories()
         if pane_id == "pane-tools":
             self.query_one(ToolPanel).refresh_scripts()
-        self.action_focus_input()
+        self.query_one("#prompt-input", ChatInputArea).focus()
 
     def _chat(self) -> ScrollableContainer:
         return self.query_one("#chat-scroll", ScrollableContainer)
@@ -3556,11 +3325,6 @@ class LogicTUI(App):
         self.call_from_thread(self._set_processing, True)
         msg = self.call_from_thread(self._mount_chat_msg, "LOGIC", "")
 
-        is_restored = bool(getattr(logic_module_ref, "restored", False))
-        self.call_from_thread(
-            self._set_spinner,
-            "Resuming..." if is_restored else "Initializing system...",
-        )
 
         if USE_REAL and logic_module_ref and hasattr(logic_module_ref, "get_startup_prompt"):
             prompt = logic_module_ref.get_startup_prompt()
@@ -3577,7 +3341,6 @@ class LogicTUI(App):
             if self._active_stream_worker is worker:
                 self._active_stream_worker = None
             self.call_from_thread(self._set_processing, False)
-            self.call_from_thread(self._set_spinner, "")
             if not USE_REAL:
                 self.call_from_thread(self._mount_chat_msg, "SYS", _demo_list_text())
             self.call_from_thread(self._flush_pending_prompts)
@@ -3586,7 +3349,6 @@ class LogicTUI(App):
         worker = get_current_worker()
         self._active_stream_worker = worker
         self.call_from_thread(self._set_processing, True)
-        self.call_from_thread(self._set_spinner, "LOGIC is working… (Esc to stop)")
         msg = self.call_from_thread(self._mount_chat_msg, "LOGIC", "")
 
         if USE_REAL and _stop_voice:
@@ -3608,6 +3370,7 @@ class LogicTUI(App):
         buf = ""
         last_t = 0.0
         stream = None
+        painted = ""
         try:
             if logic_ai is None:
                 buf = "[Stream Error: logic_ai is not available]"
@@ -3615,6 +3378,15 @@ class LogicTUI(App):
                 stream = logic_ai.call_logic(prompt)
                 _ctx_logged = False
                 for chunk in stream:
+                    if worker.is_cancelled:
+                        buf += "\n[generation cancelled]"
+                        break
+                    if not chunk:  # idle heartbeat: flush tail, tick timer
+                        now = time.monotonic()
+                        if buf != painted or now - last_t >= 0.5:
+                            self.call_from_thread(self._update_stream_chunk, msg, buf, True)
+                            painted, last_t = buf, now
+                        continue
                     # Once call_logic has built final_prompt, mirror the full
                     # model-bound context (memory / activity / tool_reminder)
                     # into the transcript — the chat UI only shows the raw user
@@ -3637,10 +3409,7 @@ class LogicTUI(App):
                                     _mirror_transcript("PROMPT", ctx)
                         except Exception:
                             pass
-                    if worker.is_cancelled:
-                        buf += "\n[generation cancelled]"
-                        break
-                    buf += chunk if chunk is not None else ""
+                    buf += chunk
                     # Flood guard: a multi-MB tool dump used to grow buf
                     # without limit — every UI tick re-parsed and re-rendered
                     # the whole buffer until the terminal froze. Keep the
@@ -3654,13 +3423,9 @@ class LogicTUI(App):
                             + buf[-(MAX_STREAM_BUF_CHARS - STREAM_BUF_HEAD_KEEP):]
                         )
                     now = time.monotonic()
-                    # _stream_state keeps a reference to buf, which forces
-                    # `buf += chunk` to copy the whole buffer on every line;
-                    # throttle it to the same gate as the UI update.
                     if now - last_t >= CHAT_STREAM_MIN_INTERVAL:
-                        self._stream_state = (msg, buf)
                         self.call_from_thread(self._update_stream_chunk, msg, buf)
-                        last_t = now
+                        painted, last_t = buf, now
         except Exception as err:
             buf += f"\n[Stream Error: {err}]"
         finally:
@@ -3673,15 +3438,9 @@ class LogicTUI(App):
                     pass
 
         self.call_from_thread(self._finalize_stream, msg, buf)
-        self.call_from_thread(self._set_spinner, "")
-        cur = self._stream_state
-        if cur is not None and cur[0] is msg:
-            self._stream_state = None
-
     def _update_stream_chunk(self, msg: ChatMessage, buf: str, force: bool = False):
         if msg is None:
             return
-        self._stream_chunk_at = time.monotonic()
         try:
             raw = buf or ""
             # Fast path: pure prose with no tool/result tags — skip full regex parse.
@@ -3726,9 +3485,9 @@ class LogicTUI(App):
         if final_text:
             _mirror_transcript(msg.sender, final_text)
 
-    def _set_spinner(self, msg: str):
-        sp = self.query_one("#spinner-slot", StatusSpinner)
-        sp.start(msg) if msg else sp.stop()
+    def _follow(self, container: ScrollableContainer) -> None:
+        if container.max_scroll_y - container.scroll_y <= 2:
+            container.scroll_end(animate=False)
 
     def _prune_hall_blocks(self, container: ScrollableContainer) -> None:
         blocks = [c for c in container.children if isinstance(c, AgentBlock)]
@@ -3761,7 +3520,7 @@ class LogicTUI(App):
         self.active_agent_blocks[agent] = block
         container.mount(block)
         self._prune_hall_blocks(container)
-        container.scroll_end(animate=False)
+        self._follow(container)
         return block
 
     def _drain_hall_stream_queue(self) -> None:
@@ -3820,7 +3579,7 @@ class LogicTUI(App):
                     block = self.active_agent_blocks.get(agent)
                     if block is not None:
                         block.flush_if_dirty()
-                    container.scroll_end(animate=False)
+                    self._follow(container)
                 except Exception:
                     pass
 
@@ -3884,7 +3643,7 @@ class LogicTUI(App):
                 if block is not None:
                     block.flush_if_dirty()
                 container = self.query_one(f"#hall-{agent}-scroll", ScrollableContainer)
-                container.scroll_end(animate=False)
+                self._follow(container)
             except Exception:
                 pass
 
@@ -3909,14 +3668,6 @@ class LogicTUI(App):
         # SCRIPT_RESULT / THREAD results are already shown live via the sink.
         # Still feed them to Logic for the feedback loop. Optionally also mount
         # as SYS so you can inspect exactly what Logic receives.
-        if (
-            isinstance(injected, str)
-            and injected.startswith("SCRIPT_RESULT:")
-            and time.monotonic() < getattr(self, "_suppress_results_until", 0.0)
-        ):
-            # Interrupted recently: drop the in-flight tool's late result so
-            # it cannot silently kick off a new LOGIC turn.
-            return
         # Heartbeat alerts (from logic_heartbeat) use the uppercase SYSTEM:
         # prefix. Strip it for the SYS bubble; forward the raw payload to
         # LOGIC so the model sees the same "SYSTEM: ..." context it would
@@ -3986,7 +3737,9 @@ class LogicTUI(App):
             except Exception:
                 _time.sleep(0.5)
                 continue
-            if text:
+            if not text:
+                _time.sleep(0.1)
+            else:
                 try:
                     user_input_queue.put(text)
                 except Exception:
@@ -4034,14 +3787,6 @@ class LogicTUI(App):
 
         if not self.is_processing and self._pending_prompts:
             self._flush_pending_prompts()
-
-        if self.is_processing and self._stream_state is not None:
-            if time.monotonic() - self._stream_chunk_at >= 1.0:
-                msg, buf = self._stream_state
-                try:
-                    self._update_stream_chunk(msg, buf, force=True)
-                except Exception:
-                    pass
 
     def execute_hall_command(self, cmd_text: str) -> None:
         raw = cmd_text.strip()
@@ -4115,6 +3860,7 @@ class LogicTUI(App):
         val = inp.text.strip()
         if not val:
             return
+        inp.remember(val)
         is_cmd = val.startswith("/")
         if self.is_processing and not is_cmd:
             # Queue instead of hard-block so the user can interrupt / follow up.
@@ -4144,10 +3890,8 @@ class LogicTUI(App):
             self._mount_chat_msg("SYS", f"Usage: {low} <task>")
             return
         if low == "/stop":
-            # Bare /stop: halt the main LOGIC turn (stream + running script)
-            # AND signal the sub-agents. Targeted /stop vinci|sage falls
+            # Bare /stop signals both sub-agents. Targeted /stop vinci|sage falls
             # through to the hall handler below.
-            self._interrupt_generation()
             self.execute_hall_command("/stop")
             return
         if low in ("/stop", "/reset") or any(
@@ -4159,13 +3903,19 @@ class LogicTUI(App):
         if text.startswith("/"):
             cmd = low
             if cmd == "/clear":
+                if self.is_processing:
+                    self._mount_chat_msg("SYS", "Wait for the turn to finish, then /clear.")
+                    return
                 for child in list(self._chat().children):
                     child.remove()
                 self._mount_chat_msg("SYS", "Chat view cleared.")
             elif cmd == "/compact":
+                if self.is_processing:
+                    self._mount_chat_msg("SYS", "Wait for the turn to finish, then /compact.")
+                    return
                 if hasattr(logic_ai, "reset_chat"):
-                    logic_ai.reset_chat()
-                self._mount_chat_msg("SYS", "Conversation history compacted.")
+                    self.run_worker(logic_ai.reset_chat, thread=True, group="backend")
+                self._mount_chat_msg("SYS", "Compacting conversation history…")
                 self._update_hud()
             elif cmd == "/v":
                 if USE_REAL and callable(toggle_voice_mode_fn):
@@ -4199,8 +3949,8 @@ class LogicTUI(App):
                         )
             else:
                 if USE_REAL and callable(terminal_code_fn):
-                    terminal_code_fn(text)
-                    self._mount_chat_msg("SYS", f"Executed directive: {text}")
+                    self.run_worker(lambda: terminal_code_fn(text), thread=True, group="backend")
+                    self._mount_chat_msg("SYS", f"Running directive: {text}")
                 else:
                     self._mount_chat_msg("SYS", f"Unknown directive '{text}'. Type /help.")
             return

@@ -57,6 +57,7 @@ import queue
 import threading
 import time
 from io import BytesIO
+import groq 
 
 temp_history_path = os.path.join(tempfile.gettempdir(),"reload_history.json")
 restored = False
@@ -149,7 +150,6 @@ speak_queue = logic_voice.speak_queue
 stop_voice = logic_voice.stop_voice
 
 API_KEY = os.getenv("API_KEY", "")
-BASE_URL = os.getenv("BASE_URL", "http://localhost:20128/v1")
 MODEL = os.getenv("MODEL")
 
 print(f'model in use: {MODEL}')
@@ -168,9 +168,29 @@ if not IS_WORKER:
     provider_router.start_router()
 # ===== End router bootstrap =====
 
+
+def get_base_url() -> str:
+    root = Path(__file__).resolve().parent / "logic_providers"
+
+    provider = ""
+    for line in (root / "config.txt").read_text(encoding="utf-8").splitlines():
+        if line.startswith("active_provider"):
+            provider = line.split("=", 1)[1].strip()
+            break
+
+    for line in (root / provider / "config.txt").read_text(encoding="utf-8").splitlines():
+        if line.startswith("base_url"):
+            print(line.split("=", 1)[1].strip())
+            return line.split("=", 1)[1].strip()
+
+    raise KeyError("base_url not found")
+
+
+
 client = OpenAI(
     api_key=API_KEY,
-    base_url=BASE_URL,
+    base_url=get_base_url(),
+
     default_headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
 )
 
@@ -434,7 +454,7 @@ class Base_AI():
             self.summary_history.append(f"User: {prompt}")
 
         if is_text_prompt and not prompt.startswith('/'):
-            if not prompt.startswith('SCRIPT_RESULT:') and self.turn_count > 1:
+            if not prompt.startswith('SCRIPT_RESULT:') and not prompt.lstrip().lower().startswith('system:'):
                 res = memory_tool("memory_retrieve", prompt=prompt)
                 relevant_memory = res.get("rendered") or ""
 
@@ -615,6 +635,7 @@ class Base_AI():
             "chat_monitor": self.chat_monitor,
             "save": self.save_script,
             "search_net": self.search_net,
+            "scrape_site":self.scrape_site,
             "memory_manager": self.memory_manager,
             "set_reminder": self.set_reminder,
             "dispatch": self.dispatch,
@@ -623,6 +644,7 @@ class Base_AI():
             "self_reload": self.self_reload,
             "say_nothing": self.say_nothing,
             "compact_session": self.compact_session
+            
         }
 
         if not is_code:
@@ -684,7 +706,7 @@ class Base_AI():
         self.memory_check_sent = False
         self.compact_check_sent = False
         print("[compact_session] session compacted")
-        user_input_queue.put("SESSION COMPACTED")
+        user_input_queue.put("SCRIPT_RESULT:SESSION COMPACTED")
     def dispatch(self, args):
         import logic_hall
         pairs = args if isinstance(args, list) else [args]
@@ -782,10 +804,10 @@ class Base_AI():
 
 
     def search_net(self,args):
-        import subprocess
+
         print('\nsearching the net...')
         search_quest = args[0]
-        import os
+
         try:
             script_dir = os.path.dirname(os.path.abspath(__file__))
             res = subprocess.run(
@@ -803,6 +825,26 @@ class Base_AI():
         print(f"\nsearch_result:{search_result} ")
         user_input_queue.put(f"SCRIPT_RESULT: {search_result}")
 
+    def scrape_site(self,args):
+        print("\nscraping site...")
+        search_link = args[0]
+
+        try:
+            script_dir = os.path.dirname(os.path.abspath(__file__))
+            res = subprocess.run(
+                ["python", os.path.join(script_dir, "logic_modules", "scrape_site.py"), search_link],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=45,
+                cwd=script_dir
+            )
+            scrape_result = (res.stdout or "").strip() if res.returncode == 0 else f"Error: {(res.stderr or '').strip()}"
+        except Exception as e:
+            scrape_result = f"Error in scrape_site.py: {e}"
+        user_input_queue.put(f"SCRIPT_RESULT:{scrape_result}")
+        
     def terminate_gen_code(self):
         if self.script_results:
             self.script_results.kill()
@@ -1176,12 +1218,13 @@ class Base_AI():
 
     def check_screen(self, args):
         global history
-        import pygame as pg
+        import winsound
         from PIL import ImageGrab
 
-        pg.mixer.init()
-        ss = pg.mixer.Sound(os.path.join('logic_audio_system', 'screenshot.wav'))
-        ss.play()
+        winsound.PlaySound(
+            os.path.join('logic_audio_system', 'screenshot.wav'),
+            winsound.SND_FILENAME | winsound.SND_ASYNC,
+        )
         question = 'explain this image in detail KEEP IT SHORT AND ACCURATE'
         if args and len(args[0].strip()) > 1:
             question = args[0]
@@ -1251,6 +1294,8 @@ class Base_AI():
             else:
                 string_args = [str(arg) for arg in args]
 
+            if not script_name.endswith('.py'):
+                script_name = f'{script_name}.py'
             path = f'{self.logic_tools}/{script_name}'
 
             if not os.path.exists(path):
@@ -1272,8 +1317,14 @@ class Base_AI():
 
 class groq_ai():
     def __init__(self):
-        import groq
-        self.client = groq.Groq(api_key=GROQ_API_KEY)
+        self._client = None
+
+    @property
+    def client(self):
+        if self._client is None:
+            import groq
+            self._client = groq.Groq(api_key=GROQ_API_KEY)
+        return self._client
         self.chat_history = [
             {
                 "role": "system",
@@ -1387,8 +1438,7 @@ class groq_ai():
 
 class Groq_session_ai():
     def __init__(self):
-        import groq
-        self.client = groq.Groq(api_key=GROQ_API_KEY)
+        self._client = None
         self.chat_history = [
             {
                 "role": "system",
@@ -1410,6 +1460,13 @@ class Groq_session_ai():
             }
         ]
         self.code_block = ''
+    @property
+    def client(self):
+        if self._client is None:
+            import groq
+            self._client = groq.Groq(api_key=GROQ_API_KEY)
+        return self._client
+
     def save_session(self, text):
         with open(str(Path(__file__).resolve().parent / 'memory' / 'summaries' / 'summaries.txt'), "w", encoding="utf-8") as f:
             f.write(text + "\n\n")
@@ -1822,7 +1879,7 @@ def poll_monitor_prompt():
         return None
     return (
         "system: [Messenger] Msg returned, send reply via "
-        "send_message_to_messenger.py directly, don't ask. "
+        "send_message_to_messenger directly, don't ask. "
         f"Chat context:\n{injected}"
     )
 

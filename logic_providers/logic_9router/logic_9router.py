@@ -6,13 +6,29 @@ import tempfile
 import time
 import win32api
 import win32con
+from pathlib import Path
+from urllib.parse import urlparse
 import win32job
+
+def _load_base_url():
+    cfg = Path(__file__).resolve().parent / "config.txt"
+    if cfg.is_file():
+        for raw_line in cfg.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            if key.strip().lower() == "base_url":
+                return val.split("#", 1)[0].strip().strip("\"'")
+    raise RuntimeError(f"Missing base_url in {cfg}")
 
 _router_job = None
 
-ROUTER_URL = "http://127.0.0.1:20128/v1"
-ROUTER_HOST = "127.0.0.1"
-ROUTER_PORT = 20128
+BASE_URL = _load_base_url()
+ROUTER_URL = BASE_URL
+_parsed_url = urlparse(BASE_URL)
+ROUTER_HOST = _parsed_url.hostname or "127.0.0.1"
+ROUTER_PORT = _parsed_url.port or 20128
 ROUTER_CMD = "9router"
 ROUTER_NAME = "9Router"
 ROUTER_START_TIMEOUT = 45

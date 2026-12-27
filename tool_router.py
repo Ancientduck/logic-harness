@@ -42,13 +42,13 @@ class ToolRouter:
 
         raw_rules: list[tuple[str, str, float]] = [
             # ─── YT / TRANSCRIPT ─────────────────────────────────────────
-            (r'(https?://)?(www\.)?(youtube\.com|youtu\.be)/\S+', 'yt_vid_transcript.py', 2.0),
+            (r'(https?://)?(www\.)?(youtube\.com|youtu\.be)/\S+', 'yt_vid_transcript', 2.0),
             (
                 r'(youtube\.com|youtu\.be).{0,150}\b(summarize|summari[sz]e|this video|about this|'
                 r'summary (this|that|it|the video)|get (the )?transcript|fetch (the )?transcript|'
                 r'what does (this|the) (vid|video|song|clip)|what (is|does) (this|the) (vid|video)|'
                 r'lyrics|what.?s (this|the) (vid|video|song) (about|say))\b',
-                'yt_vid_transcript.py',
+                'yt_vid_transcript',
                 6.0,
             ),
             (
@@ -56,42 +56,42 @@ class ToolRouter:
                 r'get (the )?transcript|fetch (the )?transcript|what does (this|the) (vid|video|song|clip)|'
                 r'what (is|does) (this|the) (vid|video)|lyrics|what.?s (this|the) (vid|video|song) (about|say))\b'
                 r'.{0,150}(youtube\.com|youtu\.be)',
-                'yt_vid_transcript.py',
+                'yt_vid_transcript',
                 6.0,
             ),
-            (r'\bwhat does (this|the) (vid|video|song|clip)\b', 'yt_vid_transcript.py', 5.0),
-            (r'\bwhat (is|does) (this|the) (vid|video)\b', 'yt_vid_transcript.py', 5.0),
-            (r'\b(get|fetch|pull|extract|show|grab)\b.{0,25}\btranscript\b', 'yt_vid_transcript.py', 6.0),
-            (r'\btranscript\b.{0,20}\b(of|for|from)\b', 'yt_vid_transcript.py', 5.0),
-            (r'\bsummari[sz]e\b.{0,40}\b(video|yt|youtube|clip)\b', 'yt_vid_transcript.py', 5.0),
-            (r'\bsummary\b.{0,15}\b(this|that|it|the video)\b', 'yt_vid_transcript.py', 3.0),
+            (r'\bwhat does (this|the) (vid|video|song|clip)\b', 'yt_vid_transcript', 5.0),
+            (r'\bwhat (is|does) (this|the) (vid|video)\b', 'yt_vid_transcript', 5.0),
+            (r'\b(get|fetch|pull|extract|show|grab)\b.{0,25}\btranscript\b', 'yt_vid_transcript', 6.0),
+            (r'\btranscript\b.{0,20}\b(of|for|from)\b', 'yt_vid_transcript', 5.0),
+            (r'\bsummari[sz]e\b.{0,40}\b(video|yt|youtube|clip)\b', 'yt_vid_transcript', 5.0),
+            (r'\bsummary\b.{0,15}\b(this|that|it|the video)\b', 'yt_vid_transcript', 3.0),
 
             # ─── SCRAPE / WEB PAGE ──────────────────────────────────────
-            (r'https?://\S+', 'scrape_site.py', 2.0),
-            (r'\bscrape\b', 'scrape_site.py', 5.0),
+            (r'https?://\S+', 'scrape_site', 2.0),
+            (r'\bscrape\b', 'scrape_site', 5.0),
             (
                 r'https?://\S+.{0,100}\b(scrape|fetch|get (the )?page|read (this )?page|'
                 r'what does (this|the) (site|page)|what.?s on (this|the) (site|page))\b',
-                'scrape_site.py',
+                'scrape_site',
                 5.0,
             ),
-            (r'\b(scrape|fetch)\b.{0,100}https?://', 'scrape_site.py', 5.0),
-            (r'\bwhat does (this|the) (site|page)\b', 'scrape_site.py', 5.0),
-            (r'\bwhat.?s on (this|the) (site|page)\b', 'scrape_site.py', 5.0),
-            (r'\b(read|open|check)\b.{0,20}\b(this|the)\b.{0,15}\b(site|page|website)\b', 'scrape_site.py', 4.0),
-            (r'\b[a-z0-9-]+\.(com|net|org|io|co|info|edu|gov|bd|uk|ai)(/|\s|\]|$)', 'scrape_site.py', 2.0),
+            (r'\b(scrape|fetch)\b.{0,100}https?://', 'scrape_site', 5.0),
+            (r'\bwhat does (this|the) (site|page)\b', 'scrape_site', 5.0),
+            (r'\bwhat.?s on (this|the) (site|page)\b', 'scrape_site', 5.0),
+            (r'\b(read|open|check)\b.{0,20}\b(this|the)\b.{0,15}\b(site|page|website)\b', 'scrape_site', 4.0),
+            (r'\b[a-z0-9-]+\.(com|net|org|io|co|info|edu|gov|bd|uk|ai)(/|\s|\]|$)', 'scrape_site', 2.0),
 
             # ─── MESSENGER ──────────────────────────────────────────────
-            (r'''\b(send|dm|text|msg)\b\s+(me|him|her|them|\w+)\s+["'][^"']+["']''', 'send_message_to_messenger.py', 6.0),
-            (r'^\s*(if\s+.{1,30}\s+)?(please\s+)?(send|text|dm|msg)\b\s+(?!a\b|the\b)(me|him|her|them|\w+)\b\s+\S+', 'send_message_to_messenger.py', 6.0),
-            (r'\b(send|forward|dm|text)\b.{0,40}\b(to|into)\b.{0,20}\b(inbox|messenger|chat)\b', 'send_message_to_messenger.py', 6.0),
-            (r'\b(send|forward|dm|text)\b.{0,25}\b(to\s+my\s+inbox|to\s+messenger)\b', 'send_message_to_messenger.py', 6.0),
-            (r'^\s*(please\s+)?(can|could|will|would)\s+you\s+(send|text|dm)\b.{0,40}\b(to|saying|that)\b', 'send_message_to_messenger.py', 6.0),
-            (r'^\s*(send|text|dm)\b.{0,40}\b(to|saying|that)\b', 'send_message_to_messenger.py', 6.0),
-            (r'\b(reply|respond)\b.{0,30}\b(to|on)\b.{0,20}\b(messenger|inbox|chat)\b', 'send_message_to_messenger.py', 5.0),
-            (r'\b(messenger|inbox)\b.{0,25}\b(message|text|reply|msg|send)\b', 'send_message_to_messenger.py', 4.0),
-            (r'\btell\b.{0,20}\b(that|him|her|them)\b.{0,30}\b(via|on|through)\b.{0,15}\bmessenger\b', 'send_message_to_messenger.py', 5.0),
-            (r'\btell\b\s+(?!me\b)(?!us\b)(?!him\b)(?!her\b)(?!them\b)(?!you\b)\w+\s+\S+', 'send_message_to_messenger.py', 5.0),
+            (r'''\b(send|dm|text|msg)\b\s+(me|him|her|them|\w+)\s+["'][^"']+["']''', 'send_message_to_messenger', 6.0),
+            (r'^\s*(if\s+.{1,30}\s+)?(please\s+)?(send|text|dm|msg)\b\s+(?!a\b|the\b)(me|him|her|them|\w+)\b\s+\S+', 'send_message_to_messenger', 6.0),
+            (r'\b(send|forward|dm|text)\b.{0,40}\b(to|into)\b.{0,20}\b(inbox|messenger|chat)\b', 'send_message_to_messenger', 6.0),
+            (r'\b(send|forward|dm|text)\b.{0,25}\b(to\s+my\s+inbox|to\s+messenger)\b', 'send_message_to_messenger', 6.0),
+            (r'^\s*(please\s+)?(can|could|will|would)\s+you\s+(send|text|dm)\b.{0,40}\b(to|saying|that)\b', 'send_message_to_messenger', 6.0),
+            (r'^\s*(send|text|dm)\b.{0,40}\b(to|saying|that)\b', 'send_message_to_messenger', 6.0),
+            (r'\b(reply|respond)\b.{0,30}\b(to|on)\b.{0,20}\b(messenger|inbox|chat)\b', 'send_message_to_messenger', 5.0),
+            (r'\b(messenger|inbox)\b.{0,25}\b(message|text|reply|msg|send)\b', 'send_message_to_messenger', 4.0),
+            (r'\btell\b.{0,20}\b(that|him|her|them)\b.{0,30}\b(via|on|through)\b.{0,15}\bmessenger\b', 'send_message_to_messenger', 5.0),
+            (r'\btell\b\s+(?!me\b)(?!us\b)(?!him\b)(?!her\b)(?!them\b)(?!you\b)\w+\s+\S+', 'send_message_to_messenger', 5.0),
 
             # ─── CHAT MONITOR ───────────────────────────────────────────
             (r'\b(read|check|see|look\s+at|any)\b.{0,30}\b(unread|new|incoming)\s+(msgs?|messages?|inbox|dms?|texts?|chats?)\b', 'chat_monitor', 6.0),
@@ -108,30 +108,30 @@ class ToolRouter:
             (r'\bwhat\b.{0,15}\b(on|in)\b.{0,10}\b(my\s+)?(screen|monitor)\b', 'check_screen', 5.0),
 
             # ─── FILE FIND ──────────────────────────────────────────────
-            (r'\b(find|locate|where\s+is|where\'s)\b.{0,35}\b(file|folder|document|pdf|docx?|xlsx?|pptx?)\b', 'find_file.py', 5.0),
-            (r'\b(read|open|show|get)\b.{0,25}\b(file|folder)\b', 'find_file.py', 4.0),
-            (r"\bwhere('s| is)\b.{0,25}\bmy\b.{0,20}\b\S+\.(pdf|docx?|xlsx?|pptx?|txt|py|json|zip)\b", 'find_file.py', 5.0),
-            (r'\b(find|locate|open|read|where)\b.{0,40}\S+\.(pdf|docx?|xlsx?|pptx?|mp[34]|mkv|zip|txt|py|json|exe|msi|lnk|ini|cfg|sav)\b', 'find_file.py', 5.0),
-            (r'\b(find|locate|open|read|where)\b.{0,40}\S+\.(txg|pfd|doc|xlx|ppt|jso)\b', 'find_file.py', 4.0),
-            (r'\S+\.(pdf|docx?|xlsx?|pptx?|mp[34]|mkv|zip|txt|py|json|exe)\b', 'find_file.py', 2.0),
+            (r'\b(find|locate|where\s+is|where\'s)\b.{0,35}\b(file|folder|document|pdf|docx?|xlsx?|pptx?)\b', 'find_file', 5.0),
+            (r'\b(read|open|show|get)\b.{0,25}\b(file|folder)\b', 'find_file', 4.0),
+            (r"\bwhere('s| is)\b.{0,25}\bmy\b.{0,20}\b\S+\.(pdf|docx?|xlsx?|pptx?|txt|py|json|zip)\b", 'find_file', 5.0),
+            (r'\b(find|locate|open|read|where)\b.{0,40}\S+\.(pdf|docx?|xlsx?|pptx?|mp[34]|mkv|zip|txt|py|json|exe|msi|lnk|ini|cfg|sav)\b', 'find_file', 5.0),
+            (r'\b(find|locate|open|read|where)\b.{0,40}\S+\.(txg|pfd|doc|xlx|ppt|jso)\b', 'find_file', 4.0),
+            (r'\S+\.(pdf|docx?|xlsx?|pptx?|mp[34]|mkv|zip|txt|py|json|exe)\b', 'find_file', 2.0),
 
             # ─── CALENDAR ───────────────────────────────────────────────
-            (r'\b(add|create|schedule|set\s+up|book|put|make)\b.{0,45}\b(event|meeting|reminder|appointment|calendar)\b', 'calendar_add_multiple_events.py', 5.0),
-            (r'\b(what do i have|what\'s on|what is on|my schedule|my plans?|calendar)\b.{0,25}\b(today|tomorrow|this week)\b', 'calendar_add_multiple_events.py', 5.0),
-            (r'\b(schedule|plans?|calendar)\b.{0,15}\b(for\s+)?(today|tomorrow)\b', 'calendar_add_multiple_events.py', 4.0),
-            (r"\bwhat'?s?\s+my\b.{0,15}\b(schedule|plan|calendar)\b", 'calendar_add_multiple_events.py', 6.0),
-            (r'\bmy\b.{0,15}\b(schedule|plan|calendar)\b.{0,15}\b(today|tomorrow|this week)\b', 'calendar_add_multiple_events.py', 6.0),
-            (r'\b(tomorrow|today)\b.{0,25}\b(at\s+\d|am|pm|\d{1,2}:\d{2})\b', 'calendar_add_multiple_events.py', 3.0),
+            (r'\b(add|create|schedule|set\s+up|book|put|make)\b.{0,45}\b(event|meeting|reminder|appointment|calendar)\b', 'calendar_add_multiple_events', 5.0),
+            (r'\b(what do i have|what\'s on|what is on|my schedule|my plans?|calendar)\b.{0,25}\b(today|tomorrow|this week)\b', 'calendar_add_multiple_events', 5.0),
+            (r'\b(schedule|plans?|calendar)\b.{0,15}\b(for\s+)?(today|tomorrow)\b', 'calendar_add_multiple_events', 4.0),
+            (r"\bwhat'?s?\s+my\b.{0,15}\b(schedule|plan|calendar)\b", 'calendar_add_multiple_events', 6.0),
+            (r'\bmy\b.{0,15}\b(schedule|plan|calendar)\b.{0,15}\b(today|tomorrow|this week)\b', 'calendar_add_multiple_events', 6.0),
+            (r'\b(tomorrow|today)\b.{0,25}\b(at\s+\d|am|pm|\d{1,2}:\d{2})\b', 'calendar_add_multiple_events', 3.0),
 
             # ─── EXERCISE ───────────────────────────────────────────────
-            (r'\blog\b.{0,25}\b(workout|exercise|push\s?ups?|pull\s?ups?|squats?|run|cardio|reps?)\b', 'exercise_logger.py', 5.0),
-            (r'\b(exercise|workout)\b.{0,20}\b(summary|log|history|today)\b', 'exercise_logger.py', 5.0),
-            (r'\bupdate\b.{0,20}\bskill\b', 'exercise_logger.py', 4.0),
-            (r'\b(log|record)\b.{0,15}\b(sets?|reps?|intensity)\b', 'exercise_logger.py', 4.0),
+            (r'\blog\b.{0,25}\b(workout|exercise|push\s?ups?|pull\s?ups?|squats?|run|cardio|reps?)\b', 'exercise_logger', 5.0),
+            (r'\b(exercise|workout)\b.{0,20}\b(summary|log|history|today)\b', 'exercise_logger', 5.0),
+            (r'\bupdate\b.{0,20}\bskill\b', 'exercise_logger', 4.0),
+            (r'\b(log|record)\b.{0,15}\b(sets?|reps?|intensity)\b', 'exercise_logger', 4.0),
 
             # ─── PHONE ──────────────────────────────────────────────────
-            (r'\b(phone|mobile|adb)\b.{0,35}\b(click|tap|press|button)\b', 'click_phone_button.py', 5.0),
-            (r'\b(click|tap|press)\b.{0,25}\b(phone|mobile)\b.{0,15}\bbutton\b', 'click_phone_button.py', 5.0),
+            (r'\b(phone|mobile|adb)\b.{0,35}\b(click|tap|press|button)\b', 'click_phone_button', 5.0),
+            (r'\b(click|tap|press)\b.{0,25}\b(phone|mobile)\b.{0,15}\bbutton\b', 'click_phone_button', 5.0),
 
             # ─── MUSIC ──────────────────────────────────────────────────
 
@@ -139,7 +139,7 @@ class ToolRouter:
             (r'\b(find|get|search|download|grab|look\s+for)\b.{0,60}\b(from|on)\s+(the\s+)?(net|web|internet|online)\b', 'search_net', 7.0),
             (r'\b(from|on)\s+(the\s+)?(net|web|internet)\b', 'search_net', 6.0),
             (r'\b(download|torrent)\b', 'search_net', 6.5),
-            (r'\b(find|get|look\s+for)\b.{0,20}\b(info|information)\b.{0,20}\b(from|on|in)\b.{0,10}\b(this|that|the)\s+(site|page|website)\b', 'scrape_site.py', 6.0),
+            (r'\b(find|get|look\s+for)\b.{0,20}\b(info|information)\b.{0,20}\b(from|on|in)\b.{0,10}\b(this|that|the)\s+(site|page|website)\b', 'scrape_site', 6.0),
             (r'\b(search|look\s?up|find\s+(info|information|out)|look\s+for\s+info)\b', 'search_net', 4.0),
             (r'\bgoogle\b(?!\s*(chrome|search)\b)', 'search_net', 4.0),
             (r'\b(what is|who is|who was|when (is|was|did|does)|where (is|was|can)|how (do|does|did|can|to|much|many|old|long))\b', 'search_net', 4.0),
@@ -154,8 +154,8 @@ class ToolRouter:
             # ─── SAVE & CODE MAPPER ──────────────────────────────────────
             (r'\bsave\b.{0,20}\b(this|that|the)\s+(code|script|as)\b', 'save', 5.0),
             (r'\bsave\s+(it|this|that)\s+as\b', 'save', 4.0),
-            (r'\b(code\s*map|map\s+code|code_mapper)\b', 'code_mapper.py', 6.0),
-            (r'\b(map|analyze)\b.{0,25}\b(codebase|code\s+structure|file\s+structure)\b', 'code_mapper.py', 4.0),
+            (r'\b(code\s*map|map\s+code|code_mapper)\b', 'code_mapper', 6.0),
+            (r'\b(map|analyze)\b.{0,25}\b(codebase|code\s+structure|file\s+structure)\b', 'code_mapper', 4.0),
         ]
 
         self.compiled: list[Rule] = [
@@ -197,15 +197,15 @@ class ToolRouter:
         )
 
         self.exclusive: dict[str, list[str]] = {
-            'yt_vid_transcript.py': ['scrape_site.py', 'search_net', 'find_file.py'],
-            'scrape_site.py': ['search_net'],
-            'send_message_to_messenger.py': ['chat_monitor', 'search_net'],
-            'chat_monitor': ['check_screen', 'send_message_to_messenger.py'],
+            'yt_vid_transcript': ['scrape_site', 'search_net', 'find_file'],
+            'scrape_site': ['search_net'],
+            'send_message_to_messenger': ['chat_monitor', 'search_net'],
+            'chat_monitor': ['check_screen', 'send_message_to_messenger'],
             'check_screen': ['chat_monitor'],
-            'find_file.py': ['search_net'],
-            'search_net': ['find_file.py'],
-            'calendar_add_multiple_events.py': ['search_net'],
-            'exercise_logger.py': ['search_net'],
+            'find_file': ['search_net'],
+            'search_net': ['find_file'],
+            'calendar_add_multiple_events': ['search_net'],
+            'exercise_logger': ['search_net'],
         }
 
     def _strip_name(self, prompt: str) -> str:
@@ -309,8 +309,8 @@ class ToolRouter:
 
         # Web/download check
         is_web = re.search(r"\b(from|on)\s+(the\s+)?(net|web|internet)|online|torrent|download|https?://", lowered)
-        first_tool = "search_net" if is_web else "find_file.py"
-        return [(1, first_tool), (2, "send_message_to_messenger.py")]
+        first_tool = "search_net" if is_web else "find_file"
+        return [(1, first_tool), (2, "send_message_to_messenger")]
 
     def route_multi(self, prompt: str, last_tool: str | None = None) -> list[tuple[int, str]]:
         clean = self._strip_name(self._prepare_prompt(prompt))

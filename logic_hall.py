@@ -3,7 +3,6 @@ from pathlib import Path
 
 import json
 import openai
-import sounddevice as sd
 import subprocess
 import time
 import os
@@ -45,7 +44,7 @@ def put_scripts():
 
     for file in py_files:
         if file:
-            usable_scripts.append(file.name)
+            usable_scripts.append(file.stem)
         else:
             usable_scripts.append('None')
 
@@ -86,7 +85,7 @@ User: {os.getenv("USER_NAME", "Apurbo")}
 
 <task_logic>
 Evaluate sequentially. Output immediately when met, then yield control to wait for system results:
-1. Search needed? Output <tool> JSON (search_net / find_file.py). Wait.
+1. Search needed? Output <tool> JSON (search_net / find_file). Wait.
 2. Existing tool matches task? Output <tool> JSON. Wait.
 3. System/local file interaction needed? Output standard ```python block. Wait.
 4. Else: Respond in plain text.
@@ -112,13 +111,13 @@ search_net (args: ["query"]) - factual/technical lookup. Use before debugging, s
 call_logic (args:["msg"]) - tell logic what you did, and where you stored the results, use this after task is done or has failed
 
 AVAILABLE SCRIPTS: {', '.join(usable_scripts) if usable_scripts else 'None.'}
-- scrape_site.py (args:['url']) - get data from a site url if needed
-- download_file.py - 2-step file downloader. ['url'] = scan + numbered list (cached; optional '--ext','pdf,zip' filter). ['url','1,2,3'] = download those serials (single '2' works too). Optional '--out','dir'.
-- yt_vid_transcript.py (args: ["video link"]) - get transcript. then summarize
-- send_message_to_messenger.py (args: [[name, msg]] or [[name, msg, file_path]]) - nested array batch list. file_path (optional): single file as a string; multiple files as a list of paths — all sent in one message. Speak as user.
-- find_file.py (args: ["file_name"]) - returns exact path. use it when path is not given to you
-- read_messenger_unread_messages.py (no args = all unread; ["name"] = targeted inbox, last 10 msgs)
-Rule: "name" must be either a listed builtin or a script filename ending in .py. No "command" field.
+- scrape_site (args:['url']) - get data from a site url if needed
+- download_file - 2-step file downloader. ['url'] = scan + numbered list (cached; optional '--ext','pdf,zip' filter). ['url','1,2,3'] = download those serials (single '2' works too). Optional '--out','dir'.
+- yt_vid_transcript (args: ["video link"]) - get transcript. then summarize
+- send_message_to_messenger (args: [[name, msg]] or [[name, msg, file_path]]) - nested array batch list. file_path (optional): single file as a string; multiple files as a list of paths — all sent in one message. Speak as user.
+- find_file (args: ["file_name"]) - returns exact path. use it when path is not given to you
+- read_messenger_unread_messages (no args = all unread; ["name"] = targeted inbox, last 10 msgs)
+Rule: "name" must be a listed builtin or script name (no .py extension). No "command" field.
 </tools>
 
 <tech_ref>
@@ -140,14 +139,15 @@ Rule: "name" must be either a listed builtin or a script filename ending in .py.
 Logic: find info on X
 {name}: <tool>{{{{"name":"search_net","args":["info about X"]}}}}</tool>
 Logic: Send a message to John saying hello and report.txt.
-{name}: <tool>{{{{"name":"send_message_to_messenger.py","args":[["John", "hello",["report.txt"]]]}}}}</tool>
+{name}: <tool>{{{{"name":"send_message_to_messenger","args":[["John", "hello",["report.txt"]]]}}}}</tool>
 </examples>
 """
     return prompt
 
 
 API_KEY = os.getenv("API_KEY", "")
-BASE_URL = os.getenv("BASE_URL", "http://localhost:20128/v1")
+from logic_providers import active_provider as _provider_router
+BASE_URL = _provider_router.BASE_URL
 
 sys_prompt_vinci = get_prompt('Vinci')
 sys_prompt_sage = get_prompt("Sage")
@@ -552,6 +552,8 @@ class Base_AI():
         else:
             string_args = [str(arg) for arg in args]
 
+        if not script_name.endswith('.py'):
+            script_name = f'{script_name}.py'
         path = f'{self.logic_tools}/{script_name}'
 
         if os.path.exists(path):

@@ -182,7 +182,7 @@ def _is_ui_boilerplate(text, link_chars=0, link_count=0):
     return False
 
 
-def parse_blocks(raw_bytes, encoding=None):
+def parse_blocks(raw_bytes, encoding=None, max_block_chars=800):
     """HTML -> list of text blocks: the page title, then headings, paragraphs, list items, table rows."""
     if not raw_bytes or not raw_bytes.strip():
         return []
@@ -207,6 +207,8 @@ def parse_blocks(raw_bytes, encoding=None):
             continue
         attr = f"{el.get('class', '')} {el.get('id', '')}"
         if _NAV_ATTR_RE.search(attr):
+            if el.xpath(".//main | .//article"):
+                continue
             el.drop_tree()
     blocks = []
     for node in doc.iter(*BLOCK_TAGS):
@@ -219,7 +221,7 @@ def parse_blocks(raw_bytes, encoding=None):
         link_chars = sum(len(" ".join(a.itertext()).split()) for a in links)
         if _is_ui_boilerplate(full_txt, link_chars, len(links)):
             continue
-        blocks.append(full_txt[:800])
+        blocks.append(full_txt[:max_block_chars] if max_block_chars else full_txt)
     return list(dict.fromkeys(b for b in [title, *blocks] if len(b) > 3))
 
 
@@ -384,7 +386,7 @@ def _launch_hidden(exe, args):
     return close
 
 
-def fetch_blocks_browser(urls):
+def fetch_blocks_browser(urls, max_block_chars=800, max_polls=15, overall_timeout=10.0):
     """Single batched zendriver fallback for blocked/JS-only URLs. The browser is killed afterwards."""
     results = {}
     urls = list(dict.fromkeys(urls))
@@ -401,7 +403,7 @@ def fetch_blocks_browser(urls):
     async def _fetch_one(browser, url):
         try:
             page = await browser.get(url, new_tab=True)
-            for _ in range(15):  # poll up to ~4.5s of sleeps, exit the instant content is ready
+            for _ in range(max_polls):  # poll up to ~4.5s of sleeps by default, exit the instant content is ready
                 await page.sleep(0.3)
                 try:
                     title = (await page.evaluate("document.title") or "").lower()
@@ -413,7 +415,7 @@ def fetch_blocks_browser(urls):
                 except Exception:
                     continue
             html = await page.evaluate("document.documentElement.outerHTML") or ""
-            blocks = parse_blocks(html.encode("utf-8", errors="ignore"), encoding="utf-8")
+            blocks = parse_blocks(html.encode("utf-8", errors="ignore"), encoding="utf-8", max_block_chars=max_block_chars)
             if not _is_junk_blocks(blocks):
                 results[url] = blocks
         except Exception as e:
@@ -462,7 +464,7 @@ def fetch_blocks_browser(urls):
                 else:
                     raise RuntimeError("hidden browser did not open its debug port")
             browser = await uc.start(host="127.0.0.1", port=CDP_PORT)
-            await asyncio.wait_for(asyncio.gather(*(_fetch_one(browser, u) for u in urls)), timeout=10.0)
+            await asyncio.wait_for(asyncio.gather(*(_fetch_one(browser, u) for u in urls)), timeout=overall_timeout)
         finally:
             if browser:
                 try:
@@ -480,12 +482,12 @@ def fetch_blocks_browser(urls):
     return results
 
 
-def fetch_blocks(url):
+def fetch_blocks(url, timeout=None, max_block_chars=800):
     blocks = []
     try:
-        r = httpx.get(url, headers=HEADERS, timeout=TIMEOUT, follow_redirects=True)
+        r = httpx.get(url, headers=HEADERS, timeout=TIMEOUT if timeout is None else timeout, follow_redirects=True)
         r.raise_for_status()
-        blocks = parse_blocks(r.content, encoding=r.encoding or "utf-8")
+        blocks = parse_blocks(r.content, encoding=r.encoding or "utf-8", max_block_chars=max_block_chars)
     except Exception:
         pass
     if _is_junk_blocks(blocks):
