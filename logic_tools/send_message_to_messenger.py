@@ -103,9 +103,27 @@ def make_driver(options):
     return webdriver.Chrome(options=options)
 
 
+_BLOCKED_URL_PATTERNS = [
+    "*.woff", "*.woff2", "*.ttf", "*.otf",
+    "*.mp4", "*.webm", "*.m4v", "*.mov", "*.mp3", "*.m4a", "*.ogg",
+    "*.jpg", "*.jpeg", "*.png", "*.gif", "*.webp", "*.avif", "*.ico",
+    "*.jpg?*", "*.jpeg?*", "*.png?*", "*.gif?*", "*.webp?*", "*.avif?*",
+    "*://fonts.gstatic.com/*",
+    "*://fonts.googleapis.com/*",
+    "*video.*.fbcdn.net/*",
+]
+
+
 def apply_perf_tuning(driver):
     try:
-        driver.execute_cdp_cmd('Network.enable', {})
+        driver.execute_cdp_cmd('Network.enable', {
+            'maxTotalBufferSize': 0,
+            'maxResourceBufferSize': 0,
+        })
+        if HEADLESS:
+            driver.execute_cdp_cmd('Network.setBlockedURLs', {
+                'urls': _BLOCKED_URL_PATTERNS,
+            })
     except Exception:
         pass
 
@@ -114,7 +132,14 @@ def _common_perf_options(options):
     options.page_load_strategy = 'none'
     options.binary_location = BRAVE_PATH
     options.add_argument("--disable-blink-features=AutomationControlled")
-    options.add_argument("--disable-features=Translate,MediaRouter,OptimizationHints,TranslateUI")
+    options.add_argument(
+        "--disable-features="
+        "Translate,TranslateUI,MediaRouter,OptimizationHints,"
+        "BraveRewards,BraveWallet,BraveNews,BraveVPN,BraveAIChat,BraveTor,"
+        "AudioServiceOutOfProcess,InterestFeedContentSuggestions,"
+        "AutofillServerCommunication,HeavyAdIntervention,"
+        "CalculateNativeWinOcclusion"
+    )
     return options
 
 
@@ -130,17 +155,29 @@ def launch_new_chrome():
         options.add_argument(f"user-data-dir={USER_DATA_DIR}")
         options.add_argument("--headless=new")
         options.add_argument("--disable-gpu")
-        options.add_argument("--window-size=1920,1200")
-        options.add_argument("--start-maximized")
+        options.add_argument("--window-size=1024,768")
+        options.add_argument("--renderer-process-limit=1")
+        options.add_argument("--process-per-site")
+        options.add_argument("--disable-site-isolation-trials")
+        options.add_argument("--js-flags=--max-old-space-size=256")
+        options.add_argument("--disable-extensions")
+        options.add_argument("--mute-audio")
     else:
         options.add_experimental_option("detach", True)
         options.add_argument(f"user-data-dir={USER_DATA_DIR}")
         options.add_argument(f"--remote-debugging-port={DEBUG_PORT}")
     options.add_argument("--no-first-run")
     options.add_argument("--no-default-browser-check")
+    options.add_argument("--disable-default-apps")
     options.add_argument("--disable-background-networking")
     options.add_argument("--disable-component-update")
     options.add_argument("--disable-sync")
+    options.add_argument("--disable-breakpad")
+    options.add_argument("--disable-domain-reliability")
+    options.add_argument("--disable-client-side-phishing-detection")
+    options.add_argument("--disable-speech-api")
+    options.add_argument("--metrics-recording-only")
+    options.add_argument("--no-pings")
     options.add_argument("--disable-session-crashed-bubble")
     options.add_argument("--hide-crash-restore-bubble")
     options = _common_perf_options(options)

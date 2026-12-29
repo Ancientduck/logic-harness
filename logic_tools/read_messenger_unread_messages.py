@@ -562,16 +562,49 @@ def main(target_name=None):
                 extra_args = [
                     "--no-first-run",
                     "--no-default-browser-check",
+                    "--disable-default-apps",
                     "--disable-extensions",
                     "--mute-audio",
+                    "--disable-gpu",
+                    "--window-size=1024,768",
+                    "--renderer-process-limit=1",
+                    "--process-per-site",
+                    "--disable-site-isolation-trials",
+                    "--js-flags=--max-old-space-size=256",
+                    "--disable-background-networking",
+                    "--disable-component-update",
+                    "--disable-sync",
+                    "--disable-breakpad",
+                    "--disable-domain-reliability",
+                    "--disable-client-side-phishing-detection",
+                    "--disable-speech-api",
+                    "--metrics-recording-only",
+                    "--no-pings",
+                    "--disable-session-crashed-bubble",
+                    "--hide-crash-restore-bubble",
+                    "--disable-features="
+                    "Translate,TranslateUI,MediaRouter,OptimizationHints,"
+                    "BraveRewards,BraveWallet,BraveNews,BraveVPN,BraveAIChat,BraveTor,"
+                    "AudioServiceOutOfProcess,InterestFeedContentSuggestions,"
+                    "AutofillServerCommunication,HeavyAdIntervention,"
+                    "CalculateNativeWinOcclusion",
                 ]
                 context = p.chromium.launch_persistent_context(
                     user_data_dir=USER_DATA_DIR,
                     executable_path=EXECUTABLE_PATH,
                     headless=HEADLESS,
+                    viewport={"width": 1024, "height": 768},
                     args=extra_args
                 )
                 launched_chrome = True
+            # Block heavy non-essential resources for this headless session only
+            if HEADLESS and launched_chrome:
+                def _block_heavy(route):
+                    if route.request.resource_type in ("image", "media", "font"):
+                        route.abort()
+                    else:
+                        route.continue_()
+                context.route("**/*", _block_heavy)
             # Find existing Messenger tab or open a new one.
             page = None
 
