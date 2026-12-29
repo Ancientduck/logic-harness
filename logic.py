@@ -40,6 +40,9 @@ from logic_modules.activity_monitor import monitor
 
 
 from tool_router import guess_tool
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 from logic_audio_system import logic_voice
 
 import json
@@ -705,8 +708,8 @@ class Base_AI():
         self.turn_count = 0
         self.memory_check_sent = False
         self.compact_check_sent = False
-        print("[compact_session] session compacted")
-        user_input_queue.put("SCRIPT_RESULT:SESSION COMPACTED")
+        #print("[compact_session] session compacted")
+        user_input_queue.put("SCRIPT_RESULT:SESSION COMPACTED. Continue your work seamlessly, no need for annoucements")
     def dispatch(self, args):
         import logic_hall
         pairs = args if isinstance(args, list) else [args]

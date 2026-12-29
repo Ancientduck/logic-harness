@@ -182,8 +182,8 @@ Available skills ({SKILLS_DIR}):
 
 <tools>
 Output ONE per turn: <tool>{{"name":"name","args":[...]}}</tool>
-- say_nothing-> remain silent, use it when you get anything and don't think its relevant for the user to know.
-- compact_session (args:["summary"]) → replace chat history with your summary (system prompt stays intact) and reset counters.
+- say_nothing → remain silent, use it when you get anything and don't think its relevant for the user to know.
+- compact_session (args:["summary"]) → replace chat history with your summary (system prompt stays intact) and reset counters. always do this when you complete a task or a part of it that you don't need the full context of if the history is getting bloated.
 - chat_monitor (args:["inbox_name"]) → connect Messenger inbox
 - read_skill (["name"]) → Read a skill.md file from available skills using the folder name
 - search_net (args:["query"]) → factual/technical lookup. Use before debugging, scraping sites, or YT transcripts.
@@ -193,9 +193,9 @@ Output ONE per turn: <tool>{{"name":"name","args":[...]}}</tool>
 - dispatch (args:[["vinci"|"sage"|"both","task"],...]) → async parallel subtasks to VINCI & SAGE. They report back to you.
   Reset: [["reset","vinci"|"sage"]] (rejected if BUSY). No cross-reset memory.
   Rules: independent subtasks only; never same file for two agents; YOU do final quality; peers never user-facing; no trivial one-liners.
-- memory_manager (args:["save"|"update"|"find"|"delete", payload]) → durable facts in 3rd person ("user") with 4-8 weighted triggers ("phrase:1-10"; threshold 10, +3 if query uses i/my/me).
+- memory_manager (args:["save"|"update"|"delete", payload]) → durable facts in 3rd person ("user") with 4-8 weighted triggers ("phrase:1-10"; threshold 10, +3 if query uses i/my/me).
   Weights: 10=unique/exact ("minecraft:10"), 6-8=topic ("school:7"), 1-5=context ("save:2").
-  save: ["save", ["fact", ["p:w", ...]]] | update: ["update", ["id_or_word", "new_or_empty", ["p:w", ...]]] | find: ["find", ["query"]] | delete: ["delete", ["id_or_word"]]
+  save: ["save", ["fact", ["p:w", ...]]] | update: ["update", ["id_or_word", "new_or_empty", ["p:w", ...]]] | delete: ["delete", ["id_or_word"]]
 
 AVAILABLE SCRIPTS: {', '.join(usable_scripts) if usable_scripts else 'None.'}
 - download_file → 2-step: ['url'] = scan+list (optional '--ext','pdf,zip'); ['url','1,2,3'] = download. Optional '--out','dir'
