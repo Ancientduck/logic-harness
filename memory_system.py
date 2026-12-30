@@ -18,6 +18,8 @@ THRESHOLD      = 10.0     # minimum weighted points to surface a memory
 MIN_SCORE      = 1.0      # normalized threshold (points / THRESHOLD)
 SELF_BONUS     = 3.0      # bonus points if query uses i/my/me/mine/myself AND best matched trigger >= 7
 SELF_MIN_TRIG  = 7.0      # minimum single matched trigger weight required to unlock SELF_BONUS
+YOUR_BONUS     = 3.0      # bonus points if query targets AI (you/your/logic) AND best matched trigger >= 7 on AI memory
+YOUR_MIN_TRIG  = 7.0      # minimum single matched trigger weight required to unlock YOUR_BONUS
 DEFAULT_WEIGHT = 5.0      # fallback weight for legacy unweighted triggers
 MAX_HITS       = 8        # default retrieval cap
 BST            = timezone(timedelta(hours=6))
@@ -50,6 +52,15 @@ REQUEST_ME_RE = re.compile(
     re.I,
 )
 SELF_MARKER = re.compile(r"\b(?:i|my|me|mine|myself)\b", re.I)
+
+# Conversational request idioms ("can you", "do you") should not count as AI-targeted queries.
+REQUEST_YOU_RE = re.compile(
+    r"\b(?:(?:can|could|would|will|should|do|did)(?:n't)?|won't|can't)\s+you\b|\bthank\s+you\b",
+    re.I,
+)
+YOUR_MARKER = re.compile(r"\b(?:you|your|yours|yourself|logic)\b", re.I)
+AI_SCOPED_RE = re.compile(r"^\s*(?:logic|the\s+assistant)\s+(?!//)|\b(?:logic|assistant)'s\b", re.I)
+AI_POSS_MEM_RE = re.compile(r"\b(?:logic|assistant)'s\b", re.I)
 
 # Third-party possessives ("brother's birthday") should block SELF_BONUS on the following word.
 OTHER_POSS_RE = re.compile(
@@ -122,6 +133,7 @@ SYNONYM_MAP = {
     "assassin": "rogue", "thief": "rogue", "shadow": "stealth",
     "hexes": "dark magic", "curse": "dark magic", "curses": "dark magic",
     "turning": "age",
+    "born": "age",
     "ranked": "competitive", "esports": "competitive",
     "tenth": "ssc", "twelfth": "hsc",
     "rigged": "unfair", "biased": "unfair",
@@ -159,6 +171,7 @@ PHRASE_SYNONYMS = {
     "pre-buff": "prebuff",
     "pre buffing": "prebuff",
     "pre-buffing": "prebuff",
+    "how old": "age",
 }
 
 _PHRASE_SYN_RES = [(re.compile(rf"(?<![a-z0-9_]){re.escape(src)}(?![a-z0-9_])"), dst) for src, dst in PHRASE_SYNONYMS.items()]
@@ -350,6 +363,12 @@ def is_meta_query(query: str) -> bool:
 def is_user_scoped_memory(text: str) -> bool:
     return bool(re.search(r"\buser\b", text.lower()))
 
+def is_ai_scoped_memory(text: str) -> bool:
+    return bool(AI_SCOPED_RE.search(text))
+
+def is_ai_possessive_memory(text: str) -> bool:
+    return bool(AI_POSS_MEM_RE.search(text))
+
 def _expand_query_terms(q_norm: str, q_tokens: List[str]) -> Tuple[str, set[str], set[str], Dict[str, List[int]]]:
     """Build normalized text with phrase synonyms, stemmed token set, and token positions."""
     q_syn_text = q_norm
@@ -476,7 +495,13 @@ def _compile_triggers(triggers: Sequence[str]) -> List[CompiledTrigger]:
         if hyphen_norm and len(hyphen_norm) >= 4 and len(p_tokens) == 2 and all(len(t) <= 3 for t in p_tokens):
             t_content = frozenset([hyphen_norm])
         else:
-            base_set = set(stem_c) if stem_c else {_stem(t) for t in p_tokens}
+            phrase_can = PHRASE_SYNONYMS.get(norm_p)
+            if phrase_can:
+                can_toks = content_tokens(phrase_can)
+                base_set = {_stem(t) for t in can_toks} if can_toks else {phrase_can}
+            else:
+                raw_base = set(stem_c) if stem_c else {_stem(t) for t in p_tokens}
+                base_set = {_stem(SYNONYM_MAP.get(t, t)) for t in raw_base}
             if hyphen_norm and len(hyphen_norm) >= 6:
                 base_set.add(_stem(hyphen_norm))
             t_content = frozenset(base_set)
@@ -638,7 +663,8 @@ class MemoryStore:
         q_hyphen_norm: str,
         has_self: bool,
         other_poss_phrases: str,
-    ) -> Tuple[float, List[Tuple[str, float]], List[str], bool]:
+        has_you: bool = False,
+    ) -> Tuple[float, List[Tuple[str, float]], List[str], bool, bool]:
         raw_matches: List[Tuple[str, float, frozenset[str], bool, bool]] = []
         for ct in rec.compiled_triggers:
             matched = False
@@ -687,14 +713,17 @@ class MemoryStore:
                 raw_matches.append((ct.phrase, eff_weight, ct.t_content, exact, blocked_self))
 
         if not raw_matches:
-            return 0.0, [], [], False
+            return 0.0, [], [], False, False
 
         raw_matches.sort(key=lambda m: (m[1], len(m[2]), 1 if m[3] else 0, len(m[0])), reverse=True)
         kept: List[Tuple[str, float]] = []
         subsumed: List[str] = []
         covered_tokens: set[str] = set()
         total = 0.0
+        is_ai_mem = is_ai_scoped_memory(rec.text)
+        block_self_mem = is_ai_possessive_memory(rec.text)
         any_self_allowed = False
+        any_your_allowed = False
         for phrase, weight, t_content, _exact, blocked_self in raw_matches:
             if t_content and t_content.issubset(covered_tokens):
                 subsumed.append(phrase)
@@ -702,20 +731,25 @@ class MemoryStore:
             kept.append((phrase, weight))
             total += weight
             covered_tokens.update(t_content)
-            if not blocked_self and weight >= SELF_MIN_TRIG:
+            if not block_self_mem and not blocked_self and weight >= SELF_MIN_TRIG:
                 any_self_allowed = True
+            if is_ai_mem and weight >= YOUR_MIN_TRIG:
+                any_your_allowed = True
 
         self_applied = bool(has_self and kept and any_self_allowed)
+        your_applied = bool(has_you and kept and any_your_allowed and not self_applied)
         if self_applied:
             total += SELF_BONUS
-        return total, kept, subsumed, self_applied
+        elif your_applied:
+            total += YOUR_BONUS
+        return total, kept, subsumed, self_applied, your_applied
 
     def _score_prompt(self, prompt: str) -> Tuple[List[SearchHit], Dict[str, Any]]:
         records = self._all_records()
         diag: Dict[str, Any] = {
             "prompt": prompt, "total_memories": len(records),
             "gate": "open", "query_tokens": [], "self_marker": False,
-            "threshold": THRESHOLD, "hits": [],
+            "your_marker": False, "threshold": THRESHOLD, "hits": [],
         }
         q = prompt.strip()
         if not q:
@@ -750,6 +784,9 @@ class MemoryStore:
         # Strip polite request idioms ("help me", "tell me") before checking SELF_MARKER.
         q_self_check = REQUEST_ME_RE.sub(" ", q)
         has_self = bool(SELF_MARKER.search(q_self_check))
+        # Strip conversational request idioms ("can you", "do you") before checking YOUR_MARKER.
+        q_you_check = REQUEST_YOU_RE.sub(" ", q)
+        has_you = bool(YOUR_MARKER.search(q_you_check))
 
         # Collect noun tokens right after a third-party possessive ("brother's birthday").
         other_poss_tokens: set[str] = set()
@@ -761,6 +798,7 @@ class MemoryStore:
 
         diag["query_tokens"] = q_tokens
         diag["self_marker"] = has_self
+        diag["your_marker"] = has_you
 
         scored: List[SearchHit] = []
         near_misses: List[Dict[str, Any]] = []
@@ -773,25 +811,33 @@ class MemoryStore:
                 if not overlap:
                     continue
                 points = 4.0 if len(overlap) == 1 else 7.0 if len(overlap) == 2 else 10.0
-                if has_self:
+                fb_self = has_self and not is_ai_possessive_memory(rec.text)
+                fb_your = has_you and is_ai_scoped_memory(rec.text) and not fb_self
+                if fb_self:
                     points += SELF_BONUS
+                elif fb_your:
+                    points += YOUR_BONUS
                 if points >= THRESHOLD:
                     score = points / THRESHOLD
                     why = f"text_fallback:{','.join(sorted(overlap))}"
-                    if has_self:
+                    if fb_self:
                         why += f"+self({SELF_BONUS:g})"
+                    elif fb_your:
+                        why += f"+your({YOUR_BONUS:g})"
                     scored.append(SearchHit(rec.id, rec.text, rec.slots, rec.state_key, score, [why]))
                 continue
 
-            total, kept, subsumed, self_applied = self._match_record_triggers(
+            total, kept, subsumed, self_applied, your_applied = self._match_record_triggers(
                 rec, q_norm, q_no_poss, q_syn_text, q_content_set, q_stemmed,
-                q_positions, q_long_tokens, q_hyphen_norm, has_self, other_poss_phrases
+                q_positions, q_long_tokens, q_hyphen_norm, has_self, other_poss_phrases, has_you
             )
             if not kept:
                 continue
             trig_desc = ",".join(f"{p}:{w:g}" for p, w in kept)
             if self_applied:
                 trig_desc += f"+self({SELF_BONUS:g})"
+            elif your_applied:
+                trig_desc += f"+your({YOUR_BONUS:g})"
             if total >= THRESHOLD:
                 scored.append(SearchHit(
                     rec.id, rec.text, rec.slots, rec.state_key,
