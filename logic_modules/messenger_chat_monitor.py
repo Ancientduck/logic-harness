@@ -151,6 +151,15 @@ def is_port_open(host="127.0.0.1", port=9222, timeout=0.2):
     except (socket.timeout, ConnectionRefusedError, OSError):
         return False
 
+def _is_driver_alive(driver):
+    if not driver:
+        return False
+    try:
+        handles = driver.window_handles
+        return bool(handles)
+    except Exception:
+        return False
+
 def start_driver():
     brave_path = DEFAULT_BRAVE_PATH
     if not os.path.exists(brave_path):
@@ -462,6 +471,16 @@ class MessengerBot:
             pass
 
     def connect_inbox(self, target_name):
+        if self.driver and not _is_driver_alive(self.driver):
+            logger.warning("Driver session is dead. Cleaning up before reconnect...")
+            try:
+                if self.driver.service:
+                    self.driver.service.stop()
+            except Exception:
+                pass
+            self.driver = None
+            self.inbox_handles.clear()
+            self.inbox_targets.clear()
         if not self.driver:
             self.driver = start_driver()
             if not self.driver:
@@ -832,11 +851,25 @@ class MessengerBot:
 
 
 def start_monitor_service(inbox_name):
-    global _active_bot
-    if _active_bot and _active_bot.driver:
-        logger.info(f"Active monitor found. Switching target to '{inbox_name}'...")
-        _active_bot.connect_inbox(inbox_name)
-        return _active_bot
+    global _active_bot, current_inbox_name
+    current_inbox_name = inbox_name
+    if _active_bot:
+        if _is_driver_alive(_active_bot.driver):
+            logger.info(f"Active monitor found. Switching target to '{inbox_name}'...")
+            _active_bot.connect_inbox(inbox_name)
+            _active_bot.start_monitoring()
+            return _active_bot
+        logger.warning("Existing monitor driver is dead. Cleaning up and restarting...")
+        try:
+            _active_bot.stop()
+        except Exception:
+            pass
+        try:
+            if _active_bot.driver and _active_bot.driver.service:
+                _active_bot.driver.service.stop()
+        except Exception:
+            pass
+        _active_bot = None
 
     bot = MessengerBot(target_chat=inbox_name)
     if bot.connect_inbox(inbox_name):
