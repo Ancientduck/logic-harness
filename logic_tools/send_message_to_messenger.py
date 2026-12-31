@@ -93,8 +93,8 @@ class SendLock:
 # ============================================================
 def is_debug_chrome_running():
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.settimeout(0.05)
-        return s.connect_ex(('localhost', DEBUG_PORT)) == 0
+        s.settimeout(0.15)
+        return s.connect_ex(('127.0.0.1', DEBUG_PORT)) == 0
 
 
 def make_driver(options):
@@ -114,7 +114,9 @@ _BLOCKED_URL_PATTERNS = [
 ]
 
 
-def apply_perf_tuning(driver):
+def apply_perf_tuning(driver, is_attached=False):
+    if is_attached:
+        return
     try:
         driver.execute_cdp_cmd('Network.enable', {
             'maxTotalBufferSize': 0,
@@ -193,7 +195,7 @@ def attach_to_existing_chrome():
     options.add_experimental_option("debuggerAddress", f"localhost:{DEBUG_PORT}")
     options = _common_perf_options(options)
     driver = make_driver(options)
-    apply_perf_tuning(driver)
+    apply_perf_tuning(driver, is_attached=True)
     return driver
 
 
@@ -1188,15 +1190,12 @@ def send_messages(the_list):
             print(f"\n[QUEUE] Target: {name} | Msg: {msg} | File: {file_path or 'none'}")
             send_message(name, msg, file_path)
     finally:
-        if HEADLESS:
-            if _OWNED_DRIVER is not None:
-                try:
-                    _OWNED_DRIVER.quit()
-                    print("[OK] Headless Brave closed.")
-                except Exception:
-                    pass
-            elif is_debug_chrome_running():
-                close_chrome()
+        if HEADLESS and _OWNED_DRIVER is not None:
+            try:
+                _OWNED_DRIVER.quit()
+                print("[OK] Headless Brave closed.")
+            except Exception:
+                pass
 
 
 # ============================================================

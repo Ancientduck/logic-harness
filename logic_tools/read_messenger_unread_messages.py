@@ -8,6 +8,7 @@ import subprocess
 import psutil
 import re
 import time
+import asyncio
 from playwright.sync_api import sync_playwright
 
 
@@ -598,12 +599,20 @@ def main(target_name=None):
                 )
                 launched_chrome = True
             # Block heavy non-essential resources for this headless session only
+            _route_handler = None
+            _routing_active = True
             if HEADLESS and launched_chrome:
                 def _block_heavy(route):
-                    if route.request.resource_type in ("image", "media", "font"):
-                        route.abort()
-                    else:
-                        route.continue_()
+                    if not _routing_active:
+                        return
+                    try:
+                        if route.request.resource_type in ("image", "media", "font"):
+                            route.abort()
+                        else:
+                            route.continue_()
+                    except (Exception, asyncio.CancelledError):
+                        pass
+                _route_handler = _block_heavy
                 context.route("**/*", _block_heavy)
             # Find existing Messenger tab or open a new one.
             page = None
@@ -693,6 +702,16 @@ def main(target_name=None):
                     f"\nTotal: {total} message(s) "
                     f"in {len(results)} conversation(s)"
                 )
+
+            if _route_handler is not None:
+                _routing_active = False
+                try:
+                    if hasattr(context, "unroute_all"):
+                        context.unroute_all(behavior="ignoreErrors")
+                    else:
+                        context.unroute("**/*", _route_handler)
+                except (Exception, asyncio.CancelledError):
+                    pass
 
     finally:
         # The ONLY condition that permits Brave cleanup:

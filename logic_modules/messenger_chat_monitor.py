@@ -34,7 +34,7 @@ logging.basicConfig(level=logging.WARNING, format="%(asctime)s - %(levelname)s -
 logger = logging.getLogger("MessengerMonitor")
 current_inbox_name = None
 
-POLL_INTERVAL = 5.0  # Polling interval in seconds
+POLL_INTERVAL = 3.0  # Polling interval in seconds
 def get_default_browser_info():
     exe_path = None
     try:
@@ -227,16 +227,26 @@ def focus_messenger_tab(driver):
     return True
 
 def get_conversation_header_text(driver):
+    ignore = ("chats", "marketplace", "requests", "search", "active now", "contacts")
+    try:
+        for elem in driver.find_elements(By.CSS_SELECTOR, "[aria-label^='Messages in conversation with ']"):
+            lbl = (elem.get_attribute("aria-label") or "").strip()
+            name = re.sub(r"^Messages in conversation with\s*", "", lbl, flags=re.IGNORECASE).strip()
+            if name and len(name) < 80 and not any(k in name.lower() for k in ignore):
+                return name
+    except Exception:
+        pass
     selectors = [
+        "div[role='main'] h2",
+        "div[role='main'] [role='heading']",
+        "div[aria-label='Conversation Information'] span",
         "h2",
-        "div[role='main'] div[dir='auto'] span",
-        "div[aria-label='Conversation Information'] span"
     ]
     for sel in selectors:
         for elem in driver.find_elements(By.CSS_SELECTOR, sel):
             try:
                 t = elem.text.strip()
-                if t and len(t) < 80 and not any(k in t.lower() for k in ["chats", "marketplace", "requests", "search"]):
+                if t and len(t) < 80 and not any(k in t.lower() for k in ignore):
                     return t
             except Exception:
                 continue
@@ -296,7 +306,7 @@ def is_message_within_hour(aria_label, now=None):
     ]
 
     past = [dt for dt in candidates
-            if dt <= now + datetime.timedelta(minutes=2)]
+            if dt <= now + datetime.timedelta(minutes=3)]
 
     if past:
         message_time = max(past)
@@ -305,7 +315,7 @@ def is_message_within_hour(aria_label, now=None):
 
     age = (now - message_time).total_seconds()
 
-    return -120 <= age <= 3600
+    return -180 <= age <= 3600
 
 def check_current_thread(driver, aliases, real_search_name):
     header = get_conversation_header_text(driver)
@@ -581,7 +591,16 @@ class MessengerBot:
         batch = []
         while hasattr(self, 'msg_queue') and self.msg_queue:
             batch.append(self.msg_queue.pop(0))
-        return [f"[{m['timestamp']}] {m['sender']}: {m['content']}" for m in batch]
+        out = []
+        last_ts = None
+        for m in batch:
+            ts = m['timestamp']
+            if ts == last_ts:
+                out.append(f"{m['sender']}: {m['content']}")
+            else:
+                out.append(f"[{ts}] {m['sender']}: {m['content']}")
+                last_ts = ts
+        return out
 
     def _monitor_loop(self):
 
@@ -626,12 +645,12 @@ class MessengerBot:
             )
 
             # Handle messages sent shortly before midnight.
-            if msg_dt > now + datetime.timedelta(minutes=2):
+            if msg_dt > now + datetime.timedelta(minutes=3):
                 msg_dt -= datetime.timedelta(days=1)
 
             age = (now - msg_dt).total_seconds()
 
-            return -120 <= age <= 3600
+            return -180 <= age <= 3600
 
         while not self.stop_event.is_set():
             try:
@@ -676,8 +695,6 @@ class MessengerBot:
                             if not msg_id or msg_id in self.processed_ids:
                                 continue
 
-                            self.processed_ids.append(msg_id)
-
                             aria_label = (
                                 node.get_attribute("aria-label") or ""
                             ).replace('\u202f', ' ').replace(
@@ -717,9 +734,19 @@ class MessengerBot:
 
                             now_dt = datetime.datetime.now()
 
-                            # Reject messages older than one hour.
+                            # Reject messages older than one hour; only mark processed if timestamp is actually rendered.
                             if not is_recent_label(aria_label, now_dt):
+                                has_ts = bool(re.search(
+                                    r"\b(\d{1,2}:\d{2}|yesterday|monday|tuesday|wednesday|thursday|friday|saturday|sunday|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec|202[0-9])\b",
+                                    aria_label,
+                                    re.IGNORECASE
+                                ))
+                                if has_ts:
+                                    self.processed_ids.append(msg_id)
                                 continue
+
+                            # Mark processed only after text_content and recent timestamp are both confirmed.
+                            self.processed_ids.append(msg_id)
 
                             now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
 
@@ -821,6 +848,8 @@ class MessengerBot:
                                 "timestamp": now_str
                             })
 
+                        except StaleElementReferenceException:
+                            continue
                         except Exception as e:
                             logger.error(f"Error parsing node: {e}")
 

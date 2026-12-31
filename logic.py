@@ -23,7 +23,7 @@ import win32gui
 import win32process
 import win32con
 
-from datetime import datetime
+from datetime import datetime, timedelta
 
 
 from logic_prompt import build_system_prompt
@@ -334,6 +334,9 @@ class Base_AI():
         self.last_activity_sent = None
         self.memory_check_sent = False
         self.compact_check_sent = False
+        self._reminder_lock = threading.Lock()
+        self._scheduled_reminder_ids = set()
+        self._midnight_timer = None
         self.monitor_thread = threading.Thread(
             target=self.activity_monitor_worker,
             daemon=True
@@ -381,14 +384,13 @@ class Base_AI():
     def activity_monitor_worker(self):
         for (
             last_title, last_proc, last_path, last_url,
-            elapsed, total, new_title, new_proc, new_path, new_url
+            elapsed, total, *_
         ) in monitor.monitor():
 
             self.activity_report = (
-                f"was: {last_title} ({last_proc}) {last_path} {last_url} | "
+                f"was: {last_title} ({last_proc}) {last_path or ''} {last_url} | "
                 f"+{monitor.format_time(elapsed)} "
-                f"(total {monitor.format_time(total)}) | "
-                f"now: {new_title} ({new_proc}) {new_path} {new_url} |"
+                f"(total {monitor.format_time(total)}) |"
             )
 
     def call_logic(self, prompt='something'):
@@ -408,7 +410,7 @@ class Base_AI():
         user_input = prompt
         time_now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-        activity_report = f"[ACTIVITY] {time_now} | " + self.activity_report
+        activity_report = f"{monitor.get_live_report()} {self.activity_report}"
 
         def speak_current():
             nonlocal current_sentence
@@ -1100,15 +1102,60 @@ class Base_AI():
             if os.path.exists(temp_path):
                 os.unlink(temp_path)
 
+    def _schedule_midnight_rollover(self, target_date=None):
+        now = datetime.now()
+        if target_date is None or target_date <= now.date():
+            next_day = now.date() + timedelta(days=1)
+        else:
+            next_day = target_date
+
+        next_midnight = datetime(next_day.year, next_day.month, next_day.day, 0, 0, 0, 500000)
+        delay = max(0.5, (next_midnight - now).total_seconds())
+
+        with self._reminder_lock:
+            if self._midnight_timer is not None:
+                self._midnight_timer.cancel()
+
+            def _on_midnight(expected=next_day):
+                if datetime.now().date() < expected:
+                    self._schedule_midnight_rollover(target_date=expected)
+                    return
+                missed_msg = self.start_logic_reminders()
+                if missed_msg:
+                    user_input_queue.put(f"system:{missed_msg}")
+
+            timer = threading.Timer(delay, _on_midnight)
+            timer.daemon = True
+            timer.start()
+            self._midnight_timer = timer
+
+    def _arm_reminder_timer(self, reminder_id, text, date_str, time_str, delay):
+        import logic_reminders
+
+        with self._reminder_lock:
+            if reminder_id in self._scheduled_reminder_ids:
+                return False
+            self._scheduled_reminder_ids.add(reminder_id)
+
+        def fire_reminder(rid=reminder_id, msg=text, d=date_str, t=time_str):
+            with self._reminder_lock:
+                self._scheduled_reminder_ids.discard(rid)
+            user_input_queue.put(
+                f"system:Reminder FIRED: {msg} , was set for {d} {t}, id:{rid}"
+            )
+            logic_reminders.delete_reminder(rid)
+
+        timer = threading.Timer(delay, fire_reminder)
+        timer.daemon = True
+        timer.start()
+        return True
+
     def start_logic_reminders(self):
         import logic_reminders
 
         logic_reminders.clear_expired_reminders()
         now = datetime.now()
         reminders = logic_reminders.get_due_reminders()
-        if not reminders:
-            return ""
-
         missed = []
 
         for reminder in reminders:
@@ -1124,20 +1171,16 @@ class Base_AI():
             delay = (due_at - now).total_seconds()
 
             if delay <= 0:
-                if reminder.get("next_launch"):
+                if delay >= -5:
+                    self._arm_reminder_timer(reminder_id, text, date_str, time_str, 0)
+                elif reminder.get("next_launch"):
                     missed.append(reminder)
                 else:
                     logic_reminders.delete_reminder(reminder_id)
             else:
-                def fire_reminder(rid=reminder_id, msg=text, d=date_str, t=time_str):
-                    user_input_queue.put(
-                        f"system:Reminder FIRED: {msg} , was set for {d} {t}, id:{rid}"
-                    )
-                    logic_reminders.delete_reminder(rid)
+                self._arm_reminder_timer(reminder_id, text, date_str, time_str, delay)
 
-                timer = threading.Timer(delay, fire_reminder)
-                timer.daemon = True
-                timer.start()
+        self._schedule_midnight_rollover()
 
         if missed:
             if len(missed) == 1:
@@ -1150,8 +1193,7 @@ class Base_AI():
             return missed_msg
 
         return ""
-        
-        
+
     def set_reminder(self, args):
         import logic_reminders
 
@@ -1178,13 +1220,7 @@ class Base_AI():
             user_input_queue.put(f"Reminder saved for {target_date} {time_str}: {text}")
             return
 
-        def fire_reminder(rid=reminder_id, msg=text):
-            user_input_queue.put(f"system:Reminder FIRED: {msg}")
-            logic_reminders.delete_reminder(rid)
-
-        timer = threading.Timer(delay, fire_reminder)
-        timer.daemon = True
-        timer.start()
+        self._arm_reminder_timer(reminder_id, text, target_date, time_str, delay)
 
         minutes = delay / 60
         user_input_queue.put(f"Reminder set: {text} - {minutes:.1f} minutes")

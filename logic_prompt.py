@@ -188,7 +188,7 @@ Output ONE per turn: <tool>{{"name":"name","args":[...]}}</tool>
 - read_skill (["name"]) → Read a skill.md file from available skills using the folder name
 - search_net (args:["query"]) → factual/technical lookup. Use before debugging, scraping sites, or YT transcripts.
 - scrape_site (args:["url"]) → scrapes the site
-- set_reminder (args:["text","YYYY-MM-DD","HH:MM:SS","next_launch_bool"]) → background timer with date, time. ALWAYS set next_launch to True by default so that the reminder persists across session restarts and fires on the next application launch if missed.
+- set_reminder (args:["text","YYYY-MM-DD","HH:MM:SS","next_launch_bool"]) → background timer with date, time (24 hours clock). ALWAYS set next_launch to True by default so that the reminder persists across session restarts and fires on the next application launch if missed.
 - read_credential (args:['filename']) → read files containing tokens: {", ".join(f for f in (lambda p: (os.makedirs(p, exist_ok=True) or os.listdir(p)))(os.path.join(os.path.dirname(os.path.abspath(__file__)), "logic_tools", "oauth_token_files")) if f.endswith(".json"))} read credential when it's relevant
 - dispatch (args:[["vinci"|"sage"|"both","task"],...]) → async parallel subtasks to VINCI & SAGE. They report back to you.
   Reset: [["reset","vinci"|"sage"]] (rejected if BUSY). No cross-reset memory.
